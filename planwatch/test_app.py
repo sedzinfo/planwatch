@@ -426,6 +426,11 @@ class TestApp(unittest.TestCase):
     def test_the_table_of_wifi_networks(self):
         self.open_wifi({}, look_wifi_demo(True))
         table = self.app.wifi.table
+        # On a small screen, such as the one of the workflow, the columns are narrow and cut long texts.
+        for column in table.columns:
+            table.column(column, width=400)
+        table.cut_again()
+        self.tick()
         rows = table.get_children()
         self.assertEqual([table.set(row, "signal") for row in rows[:3]], ["96%", "86%", "79%"])
         self.assertEqual({table.set(row, "state") for row in rows[:3]}, {"yours"})

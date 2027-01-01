@@ -1,10 +1,10 @@
 # TODO
 
-## Once the repository is on GitHub
+## On GitHub
 
-- Check the first run of [build-exe.yml](.github/workflows/build-exe.yml), the LanWatch.exe that it keeps, and
-  the steps and links of the README that need GitHub: the installation with pip and pipx, the download of the
-  executable, and the badges.
+- Push the change in `planwatch/test_app.py`: without it [build-exe.yml](.github/workflows/build-exe.yml) stops
+  at the tests. Then check its run, the LanWatch.exe that it keeps, and the steps and links of the README that
+  need GitHub: the installation with pip and pipx, the download of the executable, and the badges.
 
 ## To check by hand
 
