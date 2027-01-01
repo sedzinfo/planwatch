@@ -613,8 +613,13 @@ class TestApp(unittest.TestCase):
 
     def get_top(self, point):
         """Returns the place of the top of an arch in the graph."""
-        curve = self.app.wifi.graph.curves[point.mac]
-        return tuple(map(round, curve[len(curve) // 2]))
+        arch = self.app.wifi.graph.arches[point.mac]
+        return round((arch.left + arch.right) / 2), round(arch.top)
+
+    def get_color(self, x, y):
+        """Returns the color of a place in the picture of the graph."""
+        picture = self.app.wifi.graph.picture
+        return "#" + "".join(f"{plane[y * picture.width + x]:02x}" for plane in picture.planes)
 
     def get_graph_texts(self, tag="all"):
         """Returns the texts in the graph. One that has a rim is there several times."""
@@ -648,7 +653,7 @@ class TestApp(unittest.TestCase):
 
     def test_the_arches_of_the_graph(self):
         graph, points = self.show_graph(), self.app.wifi.points
-        self.assertEqual(set(graph.curves), set(points))
+        self.assertEqual(set(graph.arches), set(points))
         for text in ("2.4 GHz", "8 access points", "5 GHz", "4 access points", "Known", "Risky", "Others", "(hidden)", "100%", "13"):
             self.assertIn(text, self.get_graph_texts())
         self.assertNotIn("6 GHz", self.get_graph_texts())
@@ -656,13 +661,15 @@ class TestApp(unittest.TestCase):
         by_signal = sorted(points.values(), key=lambda point: -point.signal)
         self.assertEqual(sorted(by_signal, key=lambda point: self.get_top(point)[1]), by_signal)
         for band in ("2.4 GHz", "5 GHz"):
-            units = [(graph.curves[point.mac][-1][0] - graph.curves[point.mac][0][0]) / (point.span[1] - point.span[0])
+            units = [(graph.arches[point.mac].right - graph.arches[point.mac].left) / (point.span[1] - point.span[0])
                      for point in points.values() if get_band(point.frequency) == band]
             self.assertAlmostEqual(min(units), max(units), places=6)
         colors = app_module.THEMES[self.app.theme]
-        lines = {graph.marks[item]: graph.itemcget(item, "fill") for item in graph.marks if graph.type(item) == "line"}
-        self.assertEqual({points[mac].name for mac, color in lines.items() if color == colors["known"]}, {"Anna Home", "DIRECT-d0-HP M404 LaserJet"})
-        self.assertEqual({points[mac].name for mac, color in lines.items() if color == colors["bad"]}, {"Anna Home", "Corner Cafe", "grandpa"})
+        tops = {mac: self.get_color(*self.get_top(point)) for mac, point in points.items()}
+        self.assertEqual({points[mac].name for mac, color in tops.items() if color == colors["known"]}, {"Anna Home", "DIRECT-d0-HP M404 LaserJet"})
+        self.assertEqual({points[mac].name for mac, color in tops.items() if color == colors["bad"]}, {"Anna Home", "Corner Cafe", "grandpa"})
+        # The picture that Tk shows is the same one.
+        self.assertEqual((graph.photo.width(), graph.photo.height()), graph.size)
 
     def test_a_click_in_the_graph(self):
         graph = self.show_graph()
@@ -698,7 +705,7 @@ class TestApp(unittest.TestCase):
         graph = self.show_graph()
         places = [graph.coords(item) for item in graph.find_all() if graph.type(item) == "text" and graph.itemcget(item, "text") == "124"]
         self.app.query.set("cafe")
-        self.assertEqual({self.app.wifi.points[mac].name for mac in graph.curves}, {"Corner Cafe", "Corner Cafe staff"})
+        self.assertEqual({self.app.wifi.points[mac].name for mac in graph.arches}, {"Corner Cafe", "Corner Cafe staff"})
         self.assertIn("0 access points", self.get_graph_texts())
         # The channels stay where they are.
         self.assertEqual([graph.coords(item) for item in graph.find_all() if graph.type(item) == "text" and graph.itemcget(item, "text") == "124"], places)
@@ -709,7 +716,7 @@ class TestApp(unittest.TestCase):
         for width, height, shown in ((700, 200, True), (250, 400, False), (1300, 100, False)):
             self.show_graph(width, height)
             with self.subTest(width=width, height=height):
-                self.assertEqual(bool(graph.curves), shown)
+                self.assertEqual(bool(graph.arches), shown)
                 self.assertLess(len(self.get_graph_texts()), wide)
         # Of 6 GHz it shows the part that all countries allow, and the rest when somebody is there.
         low, high = (ACCESS_POINTS[0][1]._replace(mac=f"02:00:00:00:00:0{number}", frequency=frequency, span=(frequency - 10, frequency + 10))
@@ -725,7 +732,7 @@ class TestApp(unittest.TestCase):
         graph = self.show_graph()
         for _ in range(2):
             self.app.switches["dark"].turn()
-            self.assertEqual(graph.cget("bg"), app_module.THEMES[self.app.theme]["card"])
+            self.assertEqual({graph.cget("bg"), self.get_color(0, 0)}, {app_module.THEMES[self.app.theme]["card"]})
 
     def test_the_model_from_the_announcement_of_an_access_point(self):
         self.scan(FOUND)

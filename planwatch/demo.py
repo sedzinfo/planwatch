@@ -234,9 +234,9 @@ def run_smoke_test(quiet=False):
 
     def use_graph():
         graph = app.wifi.graph
-        check(set(graph.curves) == set(app.wifi.points), "the Wi-Fi networks are in the graph")
-        curve = graph.curves[IMITATION]
-        x, y = map(round, curve[len(curve) // 2])
+        check(set(graph.arches) == set(app.wifi.points), "the Wi-Fi networks are in the graph")
+        arch = graph.arches[IMITATION]
+        x, y = round((arch.left + arch.right) / 2), round(arch.top)
         for event in ("<Motion>", "<Button-1>"):
             graph.event_generate(event, x=x, y=y)
         check(graph.find_withtag("tip"), "the graph tells what is under the mouse")
@@ -262,7 +262,7 @@ def run_smoke_test(quiet=False):
     wait_for(lambda: app.notice and app.label.get(), answer)
     wait_for(lambda: late in app.registry.devices and app.registry.devices[late].trust == TRUSTED and app.filter == "wifi"
              and app.wifi.points, use_wifi)
-    wait_for(lambda: app.wifi.graph.curves, use_graph)
+    wait_for(lambda: app.wifi.graph.arches, use_graph)
     wait_for(lambda: 0 < len(app.wifi.points) < len(ACCESS_POINTS), use_adapter)
     root.after(60000, lambda: (check(False, "the test ended by itself"), root.destroy()))
     root.mainloop()
