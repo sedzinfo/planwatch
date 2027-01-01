@@ -12,15 +12,17 @@ from unittest import mock
 from planwatch import app as app_module
 from planwatch.app import COLUMNS, INTERVALS, TITLE, TRIES, App, get_sort_key
 from planwatch.demo import (
-    ACCESS_POINTS, CONNECTION, DEVICES, IMITATION, LATE, MAPPINGS, DemoMakers, identify_demo, look_wifi_demo, make_registry,
+    ACCESS_POINTS, ADAPTERS, CONNECTION, DEVICES, IMITATION, LATE, MAPPINGS, DemoMakers, identify_demo, look_wifi_demo, make_registry,
     run_smoke_test,
 )
 from planwatch.devices import AWAY, LOG, NEW, TRUSTED, UNTRUSTED, Registry
-from planwatch.wifi import NOT_ALLOWED, TURNED_OFF, WifiProblem
+from planwatch.wifi import NOT_ALLOWED, TURNED_OFF, Look
 
 CAMERA, NEW_ONE = DEVICES[9][1], DEVICES[10][1]
 FOUND = {mac: [f"192.168.1.{number}"] for number, mac, *_ in DEVICES}
 LATER = {**FOUND, LATE[1]: [f"192.168.1.{LATE[0]}"]}
+# A look for Wi-Fi networks that finds none.
+NOTHING = Look({}, {})
 
 
 class FakeWorker:
@@ -365,20 +367,21 @@ class TestApp(unittest.TestCase):
         self.app.copy_list()
         self.assertIn(whole, copied[0])
 
+    def answer_wifi(self, result):
+        """Gives the look for Wi-Fi networks that is at work its result, or an error. Returns what it was asked."""
+        name, look, arguments = self.worker.jobs.pop()
+        self.assertEqual((name, look), ("wifi", "look_wifi"))
+        self.worker.results.append((name, None, result) if isinstance(result, Exception) else (name, result, None))
+        self.tick()
+        return arguments
+
     def open_wifi(self, *results):
-        """Opens the Wi-Fi tab, and gives its looks these results: access points or an error. Returns what they were asked."""
+        """Opens the Wi-Fi tab, and gives its looks these results. Returns what each was asked."""
         if not self.registry.online:
             self.scan(FOUND)
         self.app.choose_filter("wifi")
         self.tick()
-        asked = []
-        for result in results:
-            name, look, arguments = self.worker.jobs.pop()
-            self.assertEqual((name, look), ("wifi", "look_wifi"))
-            asked += arguments
-            self.worker.results.append((name, None, result) if isinstance(result, Exception) else (name, result, None))
-            self.tick()
-        return asked
+        return [self.answer_wifi(result) for result in results]
 
     def test_wifi_networks_are_looked_for_only_while_the_tab_shows(self):
         self.scan(FOUND)
@@ -386,17 +389,15 @@ class TestApp(unittest.TestCase):
         # What the system knows comes first, and a fresh look follows at once. Then the next one waits for the interval.
         self.app.choose_filter("wifi")
         self.assertIn("Looking for the Wi-Fi networks", self.get_text(self.app.status))
-        self.assertEqual(self.open_wifi(look_wifi_demo(False), look_wifi_demo(True)), [False, True])
+        self.assertEqual(self.open_wifi(look_wifi_demo(False), look_wifi_demo(True)), [(False, "all"), (True, "all")])
         self.assertEqual(self.worker.jobs, [])
         self.assertAlmostEqual(self.app.wifi.next_look - time.monotonic(), 60, delta=2)
         self.assertIn(f"9 Wi-Fi networks in reach, from {len(ACCESS_POINTS)} access points", self.get_text(self.app.status))
         # Look now is for the tab that shows.
         self.app.scan_button.invoke()
         self.tick()
-        self.assertEqual(self.worker.jobs.pop(), ("wifi", "look_wifi", (True,)))
         self.assertTrue(self.app.scan_button.instate(["disabled"]))
-        self.worker.results.append(("wifi", look_wifi_demo(True), None))
-        self.tick()
+        self.assertEqual(self.answer_wifi(look_wifi_demo(True)), (True, "all"))
         # A tab that opens again soon still has its networks.
         self.app.choose_filter("all")
         self.app.choose_filter("wifi")
@@ -409,7 +410,7 @@ class TestApp(unittest.TestCase):
         self.assertIn("devices online", self.get_text(self.app.status))
 
     def test_the_interval_holds_for_wifi_too(self):
-        self.open_wifi({}, look_wifi_demo(True))
+        self.open_wifi(NOTHING, look_wifi_demo(True))
         for seconds, text in ((600, "the next at"), (0, "Last look at")):
             self.app.interval.set(seconds)
             self.app.set_interval()
@@ -421,10 +422,53 @@ class TestApp(unittest.TestCase):
         self.app.show_state()
         self.assertTrue(self.get_text(self.app.status).endswith(", looking now"))
         self.app.wifi.last_end -= 11
-        self.assertEqual(self.open_wifi({}), [True])
+        self.assertEqual(self.open_wifi(NOTHING), [(True, "all")])
+
+    def test_the_choice_of_the_wifi_adapter(self):
+        tab, menu = self.app.wifi, self.app.wifi.adapter_menu
+        # A single adapter leaves no choice. One that is plugged in later shows up at the next look.
+        self.open_wifi(NOTHING, look_wifi_demo(True)._replace(adapters={"inside": ADAPTERS["inside"]}))
+        self.assertEqual(tab.adapter_button.winfo_manager(), "")
+        self.app.scan_button.invoke()
+        self.tick()
+        self.assertEqual(self.answer_wifi(look_wifi_demo(True)), (True, "all"))
+        self.assertEqual((tab.adapter_button.winfo_manager(), self.get_text(tab.adapter_button)), ("pack", "All adapters"))
+        self.assertEqual([menu.entrycget(place, "label") for place in range(menu.index("end") + 1)], ["All adapters", *sorted(ADAPTERS.values())])
+        for name, manager in (("all", ""), ("wifi", "pack")):
+            self.app.choose_filter(name)
+            self.assertEqual(tab.adapter_button.winfo_manager(), manager)
+        # What the chosen one knows already comes first again.
+        menu.invoke(ADAPTERS["usb"])
+        self.assertEqual((self.registry.settings["adapter"], self.get_text(tab.adapter_button)), ("usb", ADAPTERS["usb"]))
+        self.tick()
+        self.assertEqual([self.answer_wifi(look_wifi_demo(fresh, "usb")) for fresh in (False, True)], [(False, "usb"), (True, "usb")])
+        self.assertEqual({tab.table.set(row, "band") for row in tab.table.get_children()}, {"2.4 GHz"})
+        # A look that ends after the choice was for the one before, so it does not count.
+        self.app.scan_button.invoke()
+        self.tick()
+        menu.invoke("All adapters")
+        before = tab.points
+        self.assertEqual(self.answer_wifi(NOTHING), (True, "usb"))
+        self.assertEqual(tab.points, before)
+        self.assertEqual(self.answer_wifi(look_wifi_demo(False)), (False, "all"))
+        self.assertEqual(len(tab.points), len(ACCESS_POINTS))
+
+    def test_a_wifi_adapter_that_is_not_plugged_in(self):
+        registry = make_registry()
+        registry.settings["adapter"] = "usb"
+        self.start(registry)
+        tab = self.app.wifi
+        others = look_wifi_demo(True)._replace(adapters={"inside": ADAPTERS["inside"], "other": "Other"})
+        self.assertEqual(self.open_wifi(others, others), [(False, "usb"), (True, "usb")])
+        self.assertEqual((self.get_text(tab.adapter_button), tab.adapter.get()), ("All adapters", "all"))
+        # It is still the chosen one when it is back.
+        self.app.scan_button.invoke()
+        self.tick()
+        self.answer_wifi(look_wifi_demo(True, "usb"))
+        self.assertEqual((self.get_text(tab.adapter_button), tab.adapter.get()), (ADAPTERS["usb"], "usb"))
 
     def test_the_table_of_wifi_networks(self):
-        self.open_wifi({}, look_wifi_demo(True))
+        self.open_wifi(NOTHING, look_wifi_demo(True))
         table = self.app.wifi.table
         # On a small screen, such as the one of the workflow, the columns are narrow and cut long texts.
         for column in table.columns:
@@ -454,7 +498,7 @@ class TestApp(unittest.TestCase):
     def test_the_chosen_wifi_network(self):
         copied = []
         self.app.copy = copied.append
-        self.open_wifi({}, look_wifi_demo(True))
+        self.open_wifi(NOTHING, look_wifi_demo(True))
         self.assertEqual(self.get_text(self.app.chosen_name), "No network chosen")
         self.assertTrue(self.app.wifi_copy.instate(["disabled"]))
         for mac, facts, note in (
@@ -481,16 +525,15 @@ class TestApp(unittest.TestCase):
         # A network that is gone is not chosen any more.
         self.app.scan_button.invoke()
         self.tick()
-        self.worker.results.append(("wifi", {}, None))
-        self.tick()
+        self.answer_wifi(NOTHING)
         self.assertEqual(self.get_text(self.app.chosen_name), "No network chosen")
         self.assertEqual(self.get_text(self.app.wifi.message_text), "No Wi-Fi network is in reach.")
 
     def test_when_wifi_networks_can_not_show(self):
-        for error, text, button in ((WifiProblem(TURNED_OFF), "turned off", False), (ValueError("odd"), "can't be shown: odd", False),
-                                    (WifiProblem(NOT_ALLOWED), "may use the location", True)):
+        for result, text, button in ((Look({}, {}, TURNED_OFF), "turned off", False), (ValueError("odd"), "can't be shown: odd", False),
+                                     (Look({}, {}, NOT_ALLOWED), "may use the location", True)):
             self.start(make_registry())
-            self.open_wifi(error)
+            self.open_wifi(result)
             tab = self.app.wifi
             with self.subTest(text):
                 self.assertIn(text, self.get_text(tab.message_text))
@@ -502,7 +545,7 @@ class TestApp(unittest.TestCase):
             tab.open_settings()
         opened.assert_called_once_with("ms-settings:privacy-location")
         tab.look_now()
-        self.assertEqual(self.open_wifi(look_wifi_demo(True)), [True])
+        self.assertEqual(self.open_wifi(look_wifi_demo(True)), [(True, "all")])
         self.assertEqual(tab.message.winfo_manager(), "")
 
     def test_each_tab_has_its_tools(self):

@@ -23,7 +23,7 @@ MINUTE = 60
 
 def make_facts(**values):
     """Returns what identify() finds out about a device that answers nothing but these values."""
-    return {"names": {}, "make": "", "model": "", "services": [], "types": [], "ports": None, "silent": False, "page": "",
+    return {"names": {}, "make": "", "model": "", "services": [], "types": [], "ports": None, "silent": False, "outside": False, "page": "",
             **values}
 
 
@@ -247,7 +247,7 @@ class TestRegistry(unittest.TestCase):
         self.registry.set_label(TV, "Τηλεόραση")
         for mac in self.registry.devices:
             self.registry.add_facts(mac, make_facts(names={"mDNS": "TV"}, ports={"80": "x"}), self.now)
-        self.registry.settings.update(theme="light", every=300, ports=False)
+        self.registry.settings.update(theme="light", every=300, ports=False, adapter="usb")
         self.assertTrue(self.registry.save())
         again = Registry(self.folder, FakeMakers())
         self.assertEqual(again.devices, self.registry.devices)

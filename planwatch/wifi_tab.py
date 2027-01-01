@@ -10,7 +10,7 @@ from planwatch.helpers import join_model
 from planwatch.identify import is_private
 from planwatch.security import WARNING
 from planwatch.table import Table
-from planwatch.wifi import NOT_ALLOWED, WifiProblem, count_neighbors, describe_security, get_band, get_channel, get_wifi_notes
+from planwatch.wifi import NOT_ALLOWED, Look, count_neighbors, describe_security, get_band, get_channel, get_wifi_notes
 
 # The columns of the table: the heading, and the width and the least width at 100% size.
 WIFI_COLUMNS = {
@@ -32,13 +32,19 @@ STATES = ("connected", "yours", "saved", "")
 class WifiTab:
     """The table of the networks, and a message in its place when there are none.
 
-    It looks only while it shows, as often as the app looks for devices. While a card listens on the other channels
+    It looks only while it shows, as often as the app looks for devices. While an adapter listens on the other channels
     its own network has to wait, and Windows shows each time that an app uses the location.
     """
 
     def __init__(self, app, place, look):
-        """Makes the tab. look(fresh) returns the access points by MAC address, as look() in wifi.py."""
+        """Makes the tab. look(fresh, adapter) returns what it found, as look() in wifi.py."""
         self.app, self.look = app, look
+        # The names of the Wi-Fi adapters of this computer by their identifier, the one that the user chose, or "all", and
+        # what the look at work uses. The menu has what is used when the chosen one is not plugged in.
+        self.adapters = {}
+        self.chosen = self.asked = app.registry.settings.get("adapter", "all")
+        self.adapter = tk.StringVar(app.root)
+        self.adapter_button, self.adapter_menu = app.add_choice(app.tools)
         # The access points, and the devices on the network that some of them belong to, both by MAC address.
         self.points, self.owners = {}, {}
         self.problem = ""
@@ -77,20 +83,51 @@ class WifiTab:
         app = self.app
         if self.looking or now < self.next_look or app.filter != "wifi" or not (app.quiet or app.root.winfo_viewable()):
             return
-        self.looking = True
-        app.worker.add_apart("wifi", self.look, self.looks > 0)
+        self.looking, self.asked = True, self.chosen
+        app.worker.add_apart("wifi", self.look, self.looks > 0, self.chosen)
         app.show_state()
 
-    def take(self, points, error):
+    def take(self, found, error):
         """Takes in what a look found."""
         self.looking = False
+        if error:
+            found = Look(self.adapters, {}, f"The networks can't be shown: {error}")
+        self.show_adapters(found.adapters)
+        if self.asked != self.chosen:
+            # The user chose another adapter in the meantime, and its look starts now.
+            return
         self.looks += 1
-        self.points = points or {}
-        self.problem = "" if not error else str(error) if isinstance(error, WifiProblem) else f"The networks can't be shown: {error}"
+        self.points, self.problem = found.points, found.problem
         self.last_end, self.last_look = time.monotonic(), time.strftime("%H:%M:%S")
         self.plan_look()
-        if self.looks == 1 and not error:
+        if self.looks == 1 and not self.problem:
             self.look_now()
+
+    ############################################################################
+    # The adapters
+
+    def show_adapters(self, adapters):
+        """Shows the menu of the adapters, if there is a choice."""
+        if adapters != self.adapters:
+            self.adapters = adapters
+            self.adapter_menu.delete(0, "end")
+            for adapter, name in (("all", "All adapters"), *sorted(adapters.items(), key=lambda item: item[1].lower())):
+                self.adapter_menu.add_radiobutton(label=name, variable=self.adapter, value=adapter, command=self.choose_adapter)
+        self.adapter.set(self.chosen if self.chosen in adapters else "all")
+        self.adapter_button.configure(text=adapters.get(self.chosen, "All adapters"))
+        if len(adapters) > 1 and self.app.filter == "wifi":
+            self.adapter_button.pack(side="left", padx=(0, self.app.scale(8)), before=self.app.interval_button)
+        else:
+            self.adapter_button.pack_forget()
+
+    def choose_adapter(self):
+        """Looks with the adapter that the user chose: what it knows already comes first again."""
+        self.chosen = self.app.registry.settings["adapter"] = self.adapter.get()
+        self.looks = 0
+        self.look_now()
+        self.app.save()
+        self.show_adapters(self.adapters)
+        self.app.show_state()
 
     ############################################################################
     # What shows

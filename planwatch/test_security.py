@@ -9,8 +9,8 @@ from planwatch.security import HINT, INFO, PORTS, WARNING, describe_port, get_no
 MAPPING = {"protocol": "TCP", "outside": "5001", "ip": "192.168.1.30", "port": "5001", "text": "DSM"}
 
 
-def make_notes(trust=TRUSTED, ports=None, maker="Maker", private=False, mappings=None, earlier=""):
-    device = Device("d8:3a:dd:00:00:01", trust, ips=["192.168.1.30"], facts={"ports": ports})
+def make_notes(trust=TRUSTED, ports=None, maker="Maker", private=False, mappings=None, earlier="", outside=False):
+    device = Device("d8:3a:dd:00:00:01", trust, ips=["192.168.1.30"], facts={"ports": ports, "outside": outside})
     return get_notes(device, maker, private, mappings, earlier)
 
 
@@ -41,6 +41,11 @@ class TestNotes(unittest.TestCase):
         self.assertIn(f"None of the {len(PORTS)} ports", make_notes(ports={})[-1][2])
         for ports, text in ((None, ""), ({}, "no open ports"), ({"80": ""}, "1 open port"), ({"80": "", "22": ""}, "2 open ports")):
             self.assertEqual(summarize(make_notes(ports=ports), ports), text)
+
+    def test_a_device_outside_the_range(self):
+        notes = make_notes(outside=True)
+        self.assertEqual([level for level, _, _ in notes], [HINT])
+        self.assertIn("outside the range of your network", notes[0][2])
 
     def test_the_ports_have_words(self):
         for port, (name, level, text) in PORTS.items():

@@ -69,6 +69,7 @@ class Device:
             "types": facts["types"] or old.get("types", []),
             "ports": old.get("ports") if asleep else facts["ports"],
             "silent": old.get("silent", False) if asleep else facts["silent"],
+            "outside": facts["outside"],
             "page": facts["page"] or old.get("page", ""),
         }
         if not asleep:
@@ -127,7 +128,7 @@ def read_device(mac, data):
             **{key: read_texts(facts.get(key)) for key in ("services", "types")},
             "ports": {port: text for port, text in read_pairs(ports).items() if port.isascii() and port.isdigit()}
             if isinstance(ports, dict) else None,
-            "silent": facts.get("silent") is True,
+            **{key: facts.get(key) is True for key in ("silent", "outside")},
         },
         checked=read_number(data.get("checked")),
         opened=read_texts(data.get("opened")),
@@ -215,7 +216,7 @@ class Registry:
             if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac) and isinstance(values, dict):
                 self.devices[mac] = read_device(mac, values)
         settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
-        kinds = {"theme": str, "log": str, "ports": bool, "told": bool, "every": int}
+        kinds = {"theme": str, "log": str, "adapter": str, "ports": bool, "told": bool, "every": int}
         self.settings = {name: value for name, value in settings.items() if type(value) is kinds.get(name)}
         self.routers = read_texts(data.get("routers"))
         self.created = read_number(data.get("created"))

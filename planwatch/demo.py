@@ -17,7 +17,7 @@ from planwatch.helpers import WINDOWS
 from planwatch.network import Connection
 from planwatch.security import describe_port
 from planwatch.tray import Tray
-from planwatch.wifi import AccessPoint
+from planwatch.wifi import AccessPoint, Look
 from planwatch.worker import Worker
 
 CONNECTION = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.10", "04:7c:16:2b:90:11", "192.168.1.1")
@@ -26,7 +26,7 @@ CONNECTION = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.10", 
 def make_facts(name="", make="", model="", services=(), ports=(), source="mDNS", page=""):
     """Returns what identify() would find about a device."""
     return {"names": {source: name} if name else {}, "make": make, "model": model, "services": list(services),
-            "types": [], "ports": {str(port): "" for port in ports}, "silent": False, "page": page}
+            "types": [], "ports": {str(port): "" for port in ports}, "silent": False, "outside": False, "page": page}
 
 
 # The last number of the IP address, the MAC address, whether it is trusted, the name that the user gave it, the
@@ -79,6 +79,8 @@ ACCESS_POINTS = (
     ("", AccessPoint("aa:5f:81:3c:e0:17", "", 27, 5180, ("WPA2",), -86, "Wi-Fi 5")),
 )
 IMITATION = ACCESS_POINTS[2][1].mac
+# The Wi-Fi adapters of the made-up computer. The one at USB hears only 2.4 GHz.
+ADAPTERS = {"inside": "Intel Wi-Fi 6 AX200 160MHz", "usb": "TP-Link Wireless USB Adapter"}
 
 
 class DemoMakers:
@@ -124,9 +126,9 @@ def identify_demo(connection, devices, ports):
     return {mac: facts for _, mac, _, _, _, facts in (*DEVICES, LATE) if mac in devices}, MAPPINGS
 
 
-def look_wifi_demo(fresh):
-    """Returns the made-up access points, as look() in wifi.py does."""
-    return {point.mac: point for _, point in ACCESS_POINTS}
+def look_wifi_demo(fresh, adapter="all"):
+    """Returns the made-up Wi-Fi adapters and access points, as look() in wifi.py does."""
+    return Look(ADAPTERS, {point.mac: point for _, point in ACCESS_POINTS if adapter != "usb" or point.frequency < 3000})
 
 
 def start_demo(joins, every, quiet=False, with_tray=False):
@@ -223,7 +225,12 @@ def run_smoke_test(quiet=False):
         check("Espressif" in copied[-1], "the details of the network are copied")
         app.copy_list()
         check("eduroam" in copied[-1], "the networks are copied")
-        root.after(1000, app.quit)
+        app.wifi.adapter_menu.invoke(ADAPTERS["usb"])
+
+    def use_adapter():
+        check(ADAPTERS["usb"] in app.wifi.adapter_button.cget("text"), "the Wi-Fi adapter is the chosen one")
+        check({app.wifi.table.set(row, "band") for row in app.wifi.table.get_children()} == {"2.4 GHz"}, "its networks are in the table")
+        root.after(500, app.quit)
 
     def wait_for(fits, step, since=None):
         # A computer with a lot to do needs longer, but the test must end.
@@ -238,6 +245,7 @@ def run_smoke_test(quiet=False):
     wait_for(lambda: app.notice and app.label.get(), answer)
     wait_for(lambda: late in app.registry.devices and app.registry.devices[late].trust == TRUSTED and app.filter == "wifi"
              and app.wifi.points, use_wifi)
+    wait_for(lambda: 0 < len(app.wifi.points) < len(ACCESS_POINTS), use_adapter)
     root.after(60000, lambda: (check(False, "the test ended by itself"), root.destroy()))
     root.mainloop()
     place.cleanup()

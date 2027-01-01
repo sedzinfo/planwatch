@@ -347,12 +347,12 @@ class TestIdentify(unittest.TestCase):
     CONNECTION = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.11", "04:7c:16:00:00:0c", "192.168.1.1",
                             ("04:7c:16:00:00:0c", "00:11:6b:00:00:02"))
     DEVICES = {"04:7c:16:00:00:0c": ["192.168.1.11"], "3c:84:6a:00:00:01": ["192.168.1.1"],
-               "b8:27:eb:00:00:14": ["192.168.1.20", "192.168.1.21"]}
+               "b8:27:eb:00:00:14": ["192.168.1.20", "192.168.1.21"], "20:e5:2a:00:00:01": ["10.0.0.1", "192.168.0.1"]}
 
     def identify(self, check_ports):
         """Returns what identify() finds out from made-up answers."""
         answers = {
-            "ask_mdns": lambda own, ips: {"192.168.1.21": make_said(workstation=("raspberrypi [b8:27:eb:00:00:14]", {})),
+            "ask_mdns": lambda own, ips: self.assertNotIn("192.168.0.1", ips) or {"192.168.1.21": make_said(workstation=("raspberrypi [b8:27:eb:00:00:14]", {})),
                                           "192.168.1.11": {"host": "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f.agentdvr", "services": {}}},
             "ask_ssdp": lambda own: {("192.168.1.1", "http://192.168.1.1/a"), ("192.168.1.99", "http://192.168.1.99/a")},
             "ask_netbios": lambda own, ips: {"192.168.1.11": "DESKTOP-ANNA"},
@@ -374,7 +374,10 @@ class TestIdentify(unittest.TestCase):
             # The router and the device with a DNS server of its own were asked for names.
             "names": {"mDNS": "raspberrypi", "DNS": "192.168.1.1 192.168.1.21"}, "make": "", "model": "",
             "services": ["_workstation._tcp"], "types": [], "ports": {"22": "SSH-2.0", "53": "", "80": ""}, "page": "Home Assistant",
-            "silent": False})
+            "silent": False, "outside": False})
+        # Nothing can be asked outside the range.
+        outside = facts["20:e5:2a:00:00:01"]
+        self.assertEqual((outside["outside"], outside["ports"], outside["silent"], outside["names"]), (True, None, False, {}))
         # The router says that a port is closed, and this computer says nothing.
         self.assertEqual([(what["ports"], what["silent"]) for what in facts.values()][:2], [({}, True), ({}, False)])
         self.assertEqual(facts["3c:84:6a:00:00:01"]["model"], "AX55")
@@ -398,6 +401,7 @@ class TestKinds(unittest.TestCase):
             ("Computer", "", False, {"services": ["_ipp._tcp", "_ssh._tcp"]}),
             ("Phone or tablet", "", True, {"ports": {"62078": ""}}),
             ("Phone or tablet?", "", True, {}),
+            ("Access point?", "NETGEAR", False, {"outside": True}),
             ("Network drive", "Synology Incorporated", False, {"ports": {"445": "", "22": ""}}),
             ("Raspberry Pi", "Raspberry Pi Trading Ltd", False, {"ports": {"22": ""}}),
             ("Computer", "", False, {"ports": {"445": ""}}),

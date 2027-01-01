@@ -12,6 +12,7 @@ Nothing leaves the local network, except the download of the makers of network c
 import ctypes
 import html
 import http.client
+import ipaddress
 import queue
 import re
 import select
@@ -587,7 +588,8 @@ def identify(connection, devices, ports):
     Returns what it found by MAC address, and the ports that the router opens to the internet, or None when
     the router does not say. Without ports it connects to no port, except for the UPnP pages.
     """
-    ips = [ip for addresses in devices.values() for ip in addresses]
+    # What is sent to an address outside the range goes to the router, so nothing can be asked there.
+    ips = [ip for addresses in devices.values() for ip in addresses if ipaddress.ip_address(ip) in connection.network]
     own = connection.ip
     found = run_together(lambda job: job[1](), [
         ("mdns", lambda: ask_mdns(own, ips)),
@@ -610,9 +612,10 @@ def identify(connection, devices, ports):
 
     result = {}
     for mac, addresses in devices.items():
-        facts = {"names": {}, "make": "", "model": "", "services": [], "types": [], "ports": None, "page": "",
+        outside = not set(addresses) & set(ips)
+        facts = {"names": {}, "make": "", "model": "", "services": [], "types": [], "ports": None, "page": "", "outside": outside,
                  # Whether no port answers, not even to say that it is closed.
-                 "silent": bool(ports) and not any(ip in addresses for ip, _ in answers)}
+                 "silent": bool(ports) and not outside and not any(ip in addresses for ip, _ in answers)}
         if mac in connection.cards:
             facts["names"]["system"] = clean_text(socket.gethostname())
         for ip in addresses:
@@ -629,7 +632,7 @@ def identify(connection, devices, ports):
             facts["model"] = facts["model"] or upnp_model or model
             facts["services"] = sorted({*facts["services"], *services})
             facts["types"] = sorted({*facts["types"], *types})
-            if ports:
+            if ports and not outside:
                 facts["ports"] = {**(facts["ports"] or {}), **{
                     str(port): greeting for (place, port), greeting in sorted(open_ports.items()) if place == ip}}
             facts["page"] = facts["page"] or next(
@@ -665,6 +668,7 @@ def guess_kind(facts, maker, private):
         ("Smart home", {"_hap._tcp", "_matter._tcp", "_hue._tcp", "_shelly._tcp", "_esphomelib._tcp"} & services
          or re.search(r"espressif|tuya|shelly|sonoff|signify|philips lighting", words)),
         ("Computer", computer),
+        ("Access point?", facts.get("outside")),
         ("Phone or tablet?", private),
     )
     return next((kind for kind, fits in rules if fits), "")

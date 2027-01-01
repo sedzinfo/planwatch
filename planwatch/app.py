@@ -274,6 +274,18 @@ class App:
         """Returns a new label with the names of its colors and its font."""
         return self.paint(tk.Label(parent, font=self.fonts[font], anchor="w", **options), bg=back, fg=color)
 
+    def make_menu(self, parent):
+        """Returns a new menu, without entries yet."""
+        return self.paint(tk.Menu(parent, tearoff=0, font=self.fonts["body"], borderwidth=0), bg="card", fg="text",
+                          activebackground="choice", activeforeground="text", selectcolor="text")
+
+    def add_choice(self, parent):
+        """Returns a new button that opens a menu, and the menu."""
+        button = ttk.Menubutton(parent)
+        menu = self.make_menu(button)
+        button.configure(menu=menu)
+        return button, menu
+
     def build(self):
         """Makes all the parts of the window."""
         root, s = self.root, self.scale
@@ -318,17 +330,14 @@ class App:
         self.add_label(header, "page", font="title", text=TITLE).grid(row=0, column=0, sticky="w")
         self.status = self.add_label(header, "page", "muted")
         self.status.grid(row=1, column=0, columnspan=2, sticky="ew")
-        tools = self.paint(tk.Frame(header), bg="page")
-        tools.grid(row=0, column=1, sticky="e")
+        self.tools = self.paint(tk.Frame(header), bg="page")
+        self.tools.grid(row=0, column=1, sticky="e")
         self.interval = tk.IntVar(self.root, self.every if self.every in dict(INTERVALS) else -1)
-        self.interval_button = ttk.Menubutton(tools)
+        self.interval_button, menu = self.add_choice(self.tools)
         self.interval_button.pack(side="left", padx=(0, s(8)))
-        menu = self.paint(tk.Menu(self.interval_button, tearoff=0, font=self.fonts["body"], borderwidth=0), bg="card",
-                          fg="text", activebackground="choice", activeforeground="text", selectcolor="text")
         for seconds, name in INTERVALS:
             menu.add_radiobutton(label=name.capitalize(), variable=self.interval, value=seconds, command=self.set_interval)
-        self.interval_button.configure(menu=menu)
-        self.scan_button = ttk.Button(tools, text="Look now", style="Accent.TButton", command=self.look_now)
+        self.scan_button = ttk.Button(self.tools, text="Look now", style="Accent.TButton", command=self.look_now)
         self.scan_button.pack(side="left")
 
     def build_banner(self):
@@ -395,8 +404,7 @@ class App:
 
     def add_menu(self, table, entries):
         """Gives a table a menu for its rows, which opens with a right click. The entries have a text and a command."""
-        menu = self.paint(tk.Menu(self.root, tearoff=0, font=self.fonts["body"], borderwidth=0), bg="card", fg="text",
-                          activebackground="choice", activeforeground="text")
+        menu = self.make_menu(self.root)
         for text, command in entries:
             menu.add_command(label=text, command=command)
 
@@ -965,6 +973,7 @@ class App:
                 else:
                     widget.grid_remove()
         self.show_tools(self.wifi_tools if name == "wifi" else self.device_tools)
+        self.wifi.show_adapters(self.wifi.adapters)
         if name == "wifi":
             self.wifi.open()
         self.refresh()
@@ -1178,7 +1187,7 @@ def main():
     registry = Registry(folder, makers)
     registry.record("started")
     app = App(root, registry, worker, lambda rounds: network.look(worker.wait, rounds), identify,
-              lambda fresh: wifi.look(worker.wait, fresh), tray)
+              lambda fresh, adapter: wifi.look(worker.wait, fresh, adapter), tray)
     if "--hidden" in options:
         app.hide()
     else:

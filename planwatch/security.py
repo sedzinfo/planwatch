@@ -87,7 +87,11 @@ def get_notes(device, maker, private, mappings, earlier):
     if device.trust == "untrusted":
         notes.append((HINT, "", "To keep it out, block its MAC address in the router, or change the password of "
                                 "the Wi-Fi. This app only tells you that it is there"))
-    if device.facts.get("silent"):
+    if device.facts.get("outside"):
+        notes.append((HINT, "", "Its IP address is outside the range of your network, so this computer can't open its page or check "
+                                "its ports. An old router that serves as an access point is often like that. To reach it, give it "
+                                "an address in the range"))
+    elif device.facts.get("silent"):
         notes.append((INFO, "", f"None of the {len(PORTS)} ports that are checked answers, not even to say that it is "
                                 "closed. The device has a firewall, or it was asleep"))
     elif ports is not None and not ports:

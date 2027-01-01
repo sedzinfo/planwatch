@@ -2,7 +2,10 @@
 `python -m unittest planwatch.test_network` in the top folder of the repository."""
 
 import ipaddress
+import socket
+import struct
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from planwatch import network
@@ -46,6 +49,8 @@ Interface: 192.168.1.11 --- 0x6
 PROC_ARP = """IP address       HW type     Flags       HW address            Mask     Device
 192.168.1.1      0x1         0x2         3c:84:6a:00:00:01     *        eth0
 192.168.1.9      0x1         0x0         00:00:00:00:00:00     *        eth0
+192.168.0.1      0x1         0x2         20:e5:2a:00:00:01     *        eth0
+192.168.0.254    0x1         0x2         20:e5:2a:00:00:02     *        wlan0
 """
 
 
@@ -74,6 +79,33 @@ class FakeSocket:
     def sendto(self, packet, address):
         self.sent.append((packet, address))
 
+    def setsockopt(self, level, option, value):
+        self.sent.append((option, value))
+
+
+class FakeThread:
+    """A thread that does its work as soon as it starts."""
+
+    def __init__(self, target, args, daemon):
+        self.target, self.args = target, args
+
+    def start(self):
+        self.target(*self.args)
+
+
+class FakeArp:
+    """SendARP of Windows. Only 192.168.0.1 answers, when the right adapter asks."""
+
+    asked = []
+
+    def SendARP(self, address, own, mac, size):  # noqa: N802
+        address, own = (socket.inet_ntoa(struct.pack("<L", number)) for number in (address, own))
+        self.asked.append(address)
+        if (address, own) != ("192.168.0.1", "192.168.1.11"):
+            return 67
+        mac[:] = bytes.fromhex("20e52a000001")
+        return 0
+
 
 class TestTexts(unittest.TestCase):
     def test_ipconfig_gives_the_mask_and_the_mac_of_the_right_adapter(self):
@@ -95,8 +127,9 @@ class TestTexts(unittest.TestCase):
         pairs = network.read_arp(ARP)
         self.assertIn(("192.168.1.20", "54:60:09:00:00:14"), pairs)
         self.assertNotIn("192.168.1.11", [ip for ip, _ in pairs])
-        # The second one did not answer.
-        self.assertEqual(network.read_proc_arp(PROC_ARP), [("192.168.1.1", "3c:84:6a:00:00:01")])
+        # The second one did not answer, and the last one is on the network of another adapter.
+        self.assertEqual([ip for ip, _ in network.read_proc_arp(PROC_ARP)], ["192.168.1.1", "192.168.0.1", "192.168.0.254"])
+        self.assertEqual(network.read_proc_arp(PROC_ARP, "eth0")[1:], [("192.168.0.1", "20:e5:2a:00:00:01")])
 
 
 class TestScan(unittest.TestCase):
@@ -124,11 +157,15 @@ class TestScan(unittest.TestCase):
         self.assertIsNone(self.find_connection(own="100.100.10.39"))
         self.assertIsNone(self.find_connection(ipconfig=IPCONFIG.replace("255.255.255.0", "255.255.0.0")))
 
-    def scan(self, size, rounds, tables):
-        """Scans a network with what the table of the system has after each part. Returns the devices and the waits."""
+    def scan(self, size, rounds, tables, outside=()):
+        """Scans a network with what the table of the system has after each part, and who answers outside the range.
+
+        Returns the devices and the waits.
+        """
         waits = []
-        connection = Connection(ipaddress.ip_network(f"192.168.0.0/{size}"), "192.168.0.11", "04:7c:16:00:00:0c", "192.168.0.1")
-        with mock.patch.object(network, "read_table", side_effect=tables):
+        connection = Connection(ipaddress.ip_network(f"192.168.0.0/{size}"), "192.168.0.11", "04:7c:16:00:00:0c", "192.168.0.1",
+                                ("04:7c:16:00:00:0c", "00:11:6b:00:00:02"))
+        with mock.patch.object(network, "read_table", side_effect=tables), mock.patch.object(network, "ask_outside", lambda *_: outside):
             return network.scan(connection, waits.append, rounds), waits
 
     def test_a_scan_asks_every_address_and_keeps_every_answer(self):
@@ -146,6 +183,31 @@ class TestScan(unittest.TestCase):
         _, waits = self.scan(22, 1, [[]] * 5)
         self.assertEqual(len(waits), 5)
         self.assertEqual(len({address for _, address in FakeSocket.sent}), 1022)
+
+    def test_a_router_outside_the_range(self):
+        router, old = "3c:84:6a:00:00:01", "20:e5:2a:00:00:01"
+        # The router of the network and another card of this computer have such an address too, but are known already.
+        found, _ = self.scan(24, 1, [[("192.168.0.1", router)]], [
+            ("192.168.1.1", old), ("10.0.0.1", old), ("192.168.1.254", router), ("192.168.8.1", "00:11:6b:00:00:02")])
+        self.assertEqual(found, {"04:7c:16:00:00:0c": ["192.168.0.11"], router: ["192.168.0.1"], old: ["10.0.0.1", "192.168.1.1"]})
+
+    def test_the_questions_outside_the_range(self):
+        connection = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.11", "04:7c:16:00:00:0c", "192.168.1.1", adapter="eth0")
+        waits = []
+        answer = [("192.168.0.1", "20:e5:2a:00:00:01")]
+        with mock.patch.multiple(network, WINDOWS=True), mock.patch.object(network.threading, "Thread", FakeThread), \
+                mock.patch.object(network.ctypes, "WinDLL", lambda _: FakeArp(), create=True):
+            self.assertEqual(network.ask_outside(connection, waits.append), answer)
+        self.assertEqual(set(FakeArp.asked), {address for address in network.FACTORY if not address.startswith("192.168.1.")})
+        with mock.patch.multiple(network, WINDOWS=False), mock.patch.object(network.socket, "SO_BINDTODEVICE", 25, create=True), \
+                mock.patch.object(Path, "read_text", lambda *_, **__: PROC_ARP):
+            self.assertEqual(network.ask_outside(connection, waits.append), answer)
+            self.assertEqual(FakeSocket.sent[:2], [(25, b"eth0"), (socket.SO_DONTROUTE, 1)])
+            self.assertEqual({address for _, (address, _) in FakeSocket.sent[2:]}, set(FakeArp.asked))
+            # An old Linux lets only root name the adapter.
+            with mock.patch.object(FakeSocket, "setsockopt", side_effect=PermissionError):
+                self.assertEqual(network.ask_outside(connection, waits.append), [])
+        self.assertEqual(waits, [network.FACTORY_TIME] * 2)
 
     def test_look_gives_none_without_a_network(self):
         with mock.patch.object(network, "find_connection", lambda: None):

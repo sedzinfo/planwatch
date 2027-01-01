@@ -17,11 +17,11 @@ from typing import NamedTuple, Optional, Tuple
 from planwatch.helpers import WINDOWS, clean_text, format_mac
 from planwatch.security import HINT, INFO, WARNING
 
-# A card needs up to 4 seconds to listen on every channel.
+# An adapter needs up to 4 seconds to listen on every channel.
 SCAN_TIME = 4
 
-NO_CARD = "This computer has no Wi-Fi card, so it can't see Wi-Fi networks."
-TURNED_OFF = "Wi-Fi is turned off on this computer. Turn it on to see the networks. It does not have to be connected."
+NO_ADAPTER = "This computer has no Wi-Fi adapter, so it can't see Wi-Fi networks."
+TURNED_OFF = "Wi-Fi is turned off. Turn it on to see the networks. It does not have to be connected."
 NOT_ALLOWED = "Windows shows Wi-Fi networks only to apps that may use the location, as the networks around you tell where " \
               "you are. In the settings, turn on \u201cLocation services\u201d and \u201cLet desktop apps access your location\u201d."
 
@@ -62,6 +62,18 @@ class AccessPoint(NamedTuple):
     model: str = ""
     load: Optional[Tuple[int, int]] = None
     state: str = ""
+
+
+class Look(NamedTuple):
+    """What a look found, or the problem when there is nothing to show.
+
+    adapters has the names of the Wi-Fi adapters of this computer by their identifier, and points the access points by
+    their MAC address.
+    """
+
+    adapters: dict
+    points: dict
+    problem: str = ""
 
 
 def get_band(frequency):
@@ -114,8 +126,8 @@ def get_wifi_notes(point, points, owned):
         notes.append((WARNING, "no password", "It has no password: anybody near can join it, and read what you send "
                                               "without encryption"))
     elif point.mac not in owned and any(other.mac in owned for other in namesakes):
-        notes.append((HINT, "", "It has the name of your Wi-Fi, but it does not belong to a device on your network. If it is "
-                                "not a repeater or an access point of yours, it can be an imitation"))
+        notes.append((HINT, "", "It has the name of your Wi-Fi, but this app does not see it on your network. If it is not a "
+                                "repeater or an access point of yours, it can be an imitation"))
     if "WEP" in security:
         notes.append((WARNING, "WEP", "WEP is so old that its password can be found in minutes. If this is yours, choose WPA2 "
                                       "or WPA3 in the router"))
@@ -212,8 +224,8 @@ class Ssid(ctypes.Structure):
     _fields_ = [("size", c_uint32), ("name", c_uint8 * 32)]
 
 
-class Card(ctypes.Structure):
-    """WLAN_INTERFACE_INFO: a Wi-Fi card."""
+class Adapter(ctypes.Structure):
+    """WLAN_INTERFACE_INFO: a Wi-Fi adapter."""
     _fields_ = [("guid", c_uint8 * 16), ("description", c_uint16 * 256), ("state", c_uint32)]
 
 
@@ -279,7 +291,7 @@ class WifiService:
             self.api = ctypes.WinDLL("wlanapi")
         except OSError:
             # Windows Server comes without it.
-            raise WifiProblem(NO_CARD) from None
+            raise WifiProblem(NO_ADAPTER) from None
         self.handle = ctypes.c_void_p()
         self.check(self.call("WlanOpenHandle", 2, None, ctypes.byref(c_uint32()), ctypes.byref(self.handle)))
         return self
@@ -296,7 +308,7 @@ class WifiService:
     def check(self, error):
         """Says in words what an error means."""
         if error:
-            raise WifiProblem({5: NOT_ALLOWED, 1062: NO_CARD, 0x80342002: TURNED_OFF}.get(
+            raise WifiProblem({5: NOT_ALLOWED, 1062: NO_ADAPTER, 0x80342002: TURNED_OFF}.get(
                 error, f"Windows could not say which networks there are (error {error:#x})."))
 
     def ask(self, name, *arguments, size):
@@ -310,19 +322,26 @@ class WifiService:
             self.api.WlanFreeMemory(place)
 
 
-def look_windows(wait, fresh):
-    """Returns the access points that the Wi-Fi cards hear, by MAC address: the one that hears it best counts."""
+def find_adapters_windows():
+    """Returns the names of the Wi-Fi adapters by their identifier (GUID)."""
     with WifiService() as service:
-        cards = [ctypes.byref(card.guid) for card in read_items(service.ask("WlanEnumInterfaces", size=ctypes.sizeof(Card)), Card)]
-        if not cards:
-            raise WifiProblem(NO_CARD)
-        if fresh and 0 in [service.call("WlanScan", service.handle, card, None, None, None) for card in cards]:
+        adapters = read_items(service.ask("WlanEnumInterfaces", size=ctypes.sizeof(Adapter)), Adapter)
+    names = {bytes(adapter.guid).hex(): bytes(adapter.description).decode("utf-16-le", "replace") for adapter in adapters}
+    # Intel(R) Wi-Fi 6 AX200 160MHz
+    return {adapter: clean_text(re.sub(r"\((?:R|TM|C)\)", "", name.split("\0")[0])) for adapter, name in names.items()}
+
+
+def listen_windows(adapters, wait, fresh):
+    """Returns the access points that these adapters hear, by MAC address: the one that hears it best counts."""
+    guids = [ctypes.byref((c_uint8 * 16).from_buffer_copy(bytes.fromhex(adapter))) for adapter in adapters]
+    with WifiService() as service:
+        if fresh and 0 in [service.call("WlanScan", service.handle, guid, None, None, None) for guid in guids]:
             wait(SCAN_TIME)
         points, problems = {}, []
-        for card in cards:
+        for guid in guids:
             try:
-                states = read_states(service.ask("WlanGetAvailableNetworkList", card, 0, size=ctypes.sizeof(Available)))
-                found = read_points(service.ask("WlanGetNetworkBssList", card, None, 3, 0, size=0), states)
+                states = read_states(service.ask("WlanGetAvailableNetworkList", guid, 0, size=ctypes.sizeof(Available)))
+                found = read_points(service.ask("WlanGetNetworkBssList", guid, None, 3, 0, size=0), states)
             except WifiProblem as problem:
                 problems.append(problem)
                 continue
@@ -331,7 +350,7 @@ def look_windows(wait, fresh):
                 known = (point.state, other.state)
                 state = next((state for state in ("connected", "saved") if state in known), "")
                 points[point.mac] = max(other, point, key=lambda one: one.signal)._replace(state=state)
-        if len(problems) == len(cards):
+        if len(problems) == len(guids):
             raise problems[0]
         return points
 
@@ -345,28 +364,43 @@ def split_line(line):
 
 
 def run_nmcli(*arguments):
-    """Returns the lines that NetworkManager prints, as fields."""
+    """Returns what NetworkManager prints."""
     try:
         answer = subprocess.run(["nmcli", "-t", *arguments], check=True, capture_output=True, encoding="utf-8",
                                 errors="replace", env={**os.environ, "LC_ALL": "C.UTF-8"}, timeout=30)
     except (OSError, subprocess.SubprocessError) as error:
         raise WifiProblem(f"NetworkManager does not answer: {clean_text(getattr(error, 'stderr', '') or error, 200)}") from None
-    return [split_line(line) for line in answer.stdout.splitlines()]
+    return answer.stdout
 
 
-def look_linux(fresh):
-    """Returns the access points that NetworkManager knows, by MAC address."""
+def read_nmcli(fields, *arguments):
+    """Returns a table of NetworkManager, as rows with these fields."""
+    return [split_line(line) for line in run_nmcli("-f", fields, *arguments).splitlines()]
+
+
+def find_adapters_linux():
+    """Returns the names of the Wi-Fi adapters by that of their device, such as wlan0."""
     if not shutil.which("nmcli"):
         raise WifiProblem("This needs NetworkManager, with its program nmcli, which is not on this computer.")
-    cards = [fields[1] for fields in run_nmcli("-f", "TYPE,STATE", "device") if fields[0] == "wifi"]
-    if not cards:
-        raise WifiProblem(NO_CARD)
-    if all(state == "unavailable" for state in cards):
+    adapters = {}
+    # Each device has a line for each fact, such as GENERAL.DEVICE:wlan0, and an empty line after them.
+    for block in run_nmcli("-f", "GENERAL.DEVICE,GENERAL.TYPE,GENERAL.VENDOR,GENERAL.PRODUCT", "device", "show").split("\n\n"):
+        facts = dict(line.split(":", 1) for line in block.splitlines() if ":" in line)
+        if facts.get("GENERAL.TYPE") == "wifi":
+            device, model = facts["GENERAL.DEVICE"], f"{facts.get('GENERAL.VENDOR', '')} {facts.get('GENERAL.PRODUCT', '')}"
+            adapters[device] = clean_text(f"{device}: {model}" if model.strip() else device)
+    return adapters
+
+
+def listen_linux(adapters, fresh):
+    """Returns the access points that these adapters, one or all of them, hear by MAC address."""
+    states = {fields[0]: fields[1] for fields in read_nmcli("DEVICE,STATE", "device")}
+    if all(states.get(adapter) == "unavailable" for adapter in adapters):
         raise WifiProblem(TURNED_OFF)
-    saved = {fields[0] for fields in run_nmcli("-f", "NAME,TYPE", "connection") if fields[1] == "802-11-wireless"}
+    saved = {fields[0] for fields in read_nmcli("NAME,TYPE", "connection") if fields[1] == "802-11-wireless"}
     points = {}
-    for fields in run_nmcli("-f", "IN-USE,BSSID,SSID,FREQ,SIGNAL,SECURITY,WPA-FLAGS,RSN-FLAGS", "device", "wifi", "list",
-                            "--rescan", "yes" if fresh else "no"):
+    for fields in read_nmcli("IN-USE,BSSID,SSID,FREQ,SIGNAL,SECURITY,WPA-FLAGS,RSN-FLAGS", "device", "wifi", "list",
+                             *(("ifname", *adapters) if len(adapters) == 1 else ()), "--rescan", "yes" if fresh else "no"):
         used, mac, name, frequency, signal, security, *flags = fields[:8]
         words = {"WPA" if word == "WPA1" else word for word in security.split()}
         name = clean_text(name)
@@ -378,10 +412,19 @@ def look_linux(fresh):
     return points
 
 
-def look(wait, fresh=True):
-    """Returns the access points around this computer, by MAC address.
+def look(wait, fresh=True, chosen="all"):
+    """Returns a Look: the Wi-Fi adapters of this computer, and the access points that they hear.
 
-    With fresh the cards listen on every channel first, which takes some seconds. Otherwise it is what the system
-    knows already. Raises WifiProblem when there is nothing to tell. wait(seconds) is time.sleep() or the like.
+    With fresh the adapters listen on every channel first, which takes some seconds. Otherwise it is what the system
+    knows already. chosen is the identifier of the only adapter to use. All listen when it is not there.
+    wait(seconds) is time.sleep() or the like.
     """
-    return look_windows(wait, fresh) if WINDOWS else look_linux(fresh)
+    adapters = {}
+    try:
+        adapters = find_adapters_windows() if WINDOWS else find_adapters_linux()
+        if not adapters:
+            raise WifiProblem(NO_ADAPTER)
+        used = [chosen] if chosen in adapters else list(adapters)
+        return Look(adapters, listen_windows(used, wait, fresh) if WINDOWS else listen_linux(used, fresh))
+    except WifiProblem as problem:
+        return Look(adapters, {}, str(problem))

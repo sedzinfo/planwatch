@@ -35,7 +35,8 @@ It works on Windows and Linux.
 - **Security notes**: warnings for what is risky, such as Telnet, FTP, Android debugging or a port that is
   open to the internet, and hints for what is good to know, such as file sharing.
 - **Wi-Fi networks**: a tab with all networks in reach, how they are protected, how strong they are and on
-  which channel, with a warning when one may be an imitation of another.
+  which channel, with a warning when one may be an imitation of another. With several Wi-Fi adapters, you can
+  choose which one to use.
 - **The router**: a warning when it suddenly has another MAC address, as another device can pose as the
   router to read what goes through it.
 - **Other networks**: on a laptop, it does not watch the network of somebody else, unless you ask.
@@ -101,7 +102,7 @@ In a clone that is not installed, run `python -m planwatch` in its top folder. O
 
 ### The first start
 
-The first look takes about 5 seconds. Every device is new then, and no warning comes up for the first 5
+The first look takes about 6 seconds. Every device is new then, and no warning comes up for the first 5
 minutes. Choose the devices that you know and press Trust, or press Trust all when you know them all.
 From then on, a new device is worth a warning.
 
@@ -128,7 +129,7 @@ Check open ports is off.
 
 ### The Wi-Fi networks in reach
 
-The tab Wi-Fi shows the Wi-Fi networks around the computer, the strongest first. This needs a Wi-Fi card, but
+The tab Wi-Fi shows the Wi-Fi networks around the computer, the strongest first. This needs a Wi-Fi adapter, but
 the computer can be connected with a cable. Each row is an access point: most routers have one at 2.4 GHz and
 one at 5 GHz, with the same name.
 
@@ -142,9 +143,14 @@ one at 5 GHz, with the same name.
 Choose a network to see more: the device that it belongs to, how many devices are on it, and whether WPS is on,
 which makes it easier to join, also for others.
 
+A computer can have several Wi-Fi adapters, such as one inside and one at USB. All of them listen, and the one that
+hears a network best counts. To use only one, choose it in the menu at the top, which is there when the computer
+has more than one. That also shows how well each of them hears: some know only 2.4 GHz. One that you plug in later
+is in the menu after the next look.
+
 An imitation has the name of a network that you know, so that your devices join it by mistake. There is a
 warning when a network has no password and others with its name have one. There is a hint when a network has the
-name of your Wi-Fi but does not belong to a device on your network, which can also be a repeater of yours.
+name of your Wi-Fi but the app does not see it on your network, which can also be a repeater of yours.
 
 Windows 11 shows Wi-Fi networks only to apps that may use the location, as the networks around you tell where
 you are. If the tab says so, turn on Location services and Let desktop apps access your location, in Settings >
@@ -200,6 +206,8 @@ in the taskbar, and closing its window ends it.
 
 - It can't keep a device out, but [the router can](#to-keep-a-device-out).
 - It sees only the network that the computer is on, not the guest network of the router.
+- A device whose address is outside the range of the network shows only if it has one of the usual addresses of
+  routers, such as 192.168.1.1. An old router that serves as an access point is often like that.
 - A device can copy the MAC address of one that you trust. Then it looks like that one.
 - A type is a guess, and the names are what the devices say themselves.
 - It tells which ports are open, not whether the device behind them is safe.

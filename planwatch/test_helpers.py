@@ -110,9 +110,10 @@ class TestIcon(unittest.TestCase):
 class TestTray(unittest.TestCase):
     def test_the_icon_passes_on_clicks_and_goes_away(self):
         tray = Tray("test")
+        # Without a taskbar too, the icon waits for one until it is closed.
+        self.addCleanup(tray.close)
         if not tray.open():
             self.skipTest("no taskbar")
-        self.addCleanup(tray.close)
         tray.set_state("x" * 500, True)
         for click in (WM_LBUTTONUP, NIN_BALLOONUSERCLICK, 0x200):
             tray.user32.PostMessageW(tray.hwnd, WM_APP, 1, click)

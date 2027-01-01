@@ -1,4 +1,4 @@
-"""Tests of wifi.py, with made-up announcements: no Wi-Fi card listens here."""
+"""Tests of wifi.py, with made-up announcements: no Wi-Fi adapter listens here."""
 
 import ctypes
 import struct
@@ -9,8 +9,8 @@ from unittest import mock
 from planwatch import wifi
 from planwatch.security import HINT, INFO, WARNING
 from planwatch.wifi import (
-    AccessPoint, Announcement, Available, Card, WifiProblem, count_neighbors, describe_security, get_band, get_channel,
-    get_wifi_notes, look_linux, look_windows, read_announcement, read_points, read_states, split_line,
+    AccessPoint, Adapter, Announcement, Available, Look, WifiProblem, count_neighbors, describe_security, get_band, get_channel,
+    get_wifi_notes, look, read_announcement, read_points, read_states, split_line,
 )
 
 ROUTER = AccessPoint("3c:84:6a:5e:10:02", "Anna Home", 96, 2437, ("WPA2", "WPA3"))
@@ -66,6 +66,12 @@ def make_states(*networks):
         bytes(Available(ssid=make_ssid(name), protected=protected, flags=flags)) for name, protected, flags in networks)
 
 
+def make_adapters(*names):
+    """Returns the answer of Windows with Wi-Fi adapters, whose identifiers start with their number."""
+    return struct.pack("<2L", len(names), 0) + b"".join(
+        bytes([number]) + bytes(15) + name.encode("utf-16-le").ljust(512, b"\0") + bytes(4) for number, name in enumerate(names))
+
+
 class TestAnnouncements(unittest.TestCase):
     def test_how_a_network_is_protected(self):
         for elements, protected, security, tkip in (
@@ -113,7 +119,7 @@ class TestWindows(unittest.TestCase):
     """The answers of wlanapi.dll. The sizes are those of its header files."""
 
     def test_sizes(self):
-        self.assertEqual([ctypes.sizeof(kind) for kind in (Card, Announcement, Available)], [532, 360, 628])
+        self.assertEqual([ctypes.sizeof(kind) for kind in (Adapter, Announcement, Available)], [532, 360, 628])
 
     def test_access_points(self):
         safe = make_rsn([4], [8])
@@ -138,8 +144,11 @@ class TestWindows(unittest.TestCase):
         states = read_states(make_states((b"Home", 1, 0), (b"Home", 1, 2), (b"Work", 1, 3), (b"Work", 1, 2), (b"Cafe", 0, 0)))
         self.assertEqual(states, {("Home", True): "saved", ("Work", True): "connected"})
 
-    def look(self, answers, fresh=False, scans=0):
-        """Looks with cards that give these answers: pairs of networks and access points, or an error in their place."""
+    def look(self, answers, fresh=False, scans=0, chosen="all"):
+        """Looks with adapters that give these answers: pairs of networks and access points, or an error in their place.
+
+        Returns what it found, how long it waited, and which of the adapters it asked for what.
+        """
         waits, asked = [], []
 
         class Service:
@@ -150,75 +159,93 @@ class TestWindows(unittest.TestCase):
             def __exit__(self, *_):
                 pass
 
-            def call(self, name, *_):
-                asked.append(name)
+            def call(self, name, _, guid, *rest):
+                asked.append((name, guid._obj[0]))
                 return scans
 
             def ask(self, name, *arguments, size):
                 if name == "WlanEnumInterfaces":
-                    return struct.pack("<2L", len(answers), 0) + bytes(Card()) * len(answers)
-                # Each card is asked for its networks first and then for its access points.
-                asked.append(name)
-                answer = answers[asked.count("WlanGetAvailableNetworkList") - 1]
-                if isinstance(answer, str):
-                    raise WifiProblem(answer)
-                return answer[name == "WlanGetNetworkBssList"]
+                    return make_adapters(*(f"Maker(R) {number}" for number in range(len(answers))))
+                number = arguments[0]._obj[0]
+                asked.append((name, number))
+                if isinstance(answers[number], str):
+                    raise WifiProblem(answers[number])
+                return answers[number][name == "WlanGetNetworkBssList"]
 
-        with mock.patch.object(wifi, "WifiService", Service):
-            return look_windows(waits.append, fresh), waits, asked
+        with mock.patch.object(wifi, "WifiService", Service), mock.patch.object(wifi, "WINDOWS", True):
+            return look(waits.append, fresh, chosen), waits, asked
 
-    def test_the_card_that_hears_it_best_counts(self):
+    def test_the_adapter_that_hears_it_best_counts(self):
         safe = make_rsn([4], [2])
         one = make_states((b"Home", 1, 2)), make_points((b"Home", 1, 2437000, 40, 7, 0x431, safe), (b"Far", 2, 2437000, 20, 7, 0x431, safe))
         two = make_states((b"Home", 1, 0)), make_points((b"Home", 1, 2437000, 80, 10, 0x431, safe))
         for answers in ((one, two), (two, one), (one, two, wifi.TURNED_OFF)):
-            points, _, _ = self.look(answers)
-            self.assertEqual({point.name: (point.signal, point.standard, point.state) for point in points.values()},
+            found, _, _ = self.look(answers)
+            self.assertEqual({point.name: (point.signal, point.standard, point.state) for point in found.points.values()},
                              {"Home": (80, "Wi-Fi 6", "saved"), "Far": (20, "Wi-Fi 4", "")})
 
-    def test_a_fresh_look_waits_for_the_cards(self):
-        card = make_states(), make_points()
-        points, waits, asked = self.look([card, card], fresh=True)
-        self.assertEqual((points, waits, asked[:2]), ({}, [wifi.SCAN_TIME], ["WlanScan"] * 2))
-        # No card listens, so there is nothing to wait for.
-        self.assertEqual(self.look([card], fresh=True, scans=5)[1], [])
-        self.assertNotIn("WlanScan", self.look([card])[2])
+    def test_a_fresh_look_waits_for_the_adapters(self):
+        quiet = make_states(), make_points()
+        found, waits, asked = self.look([quiet, quiet], fresh=True)
+        self.assertEqual((found.points, waits, asked[:2]), ({}, [wifi.SCAN_TIME], [("WlanScan", 0), ("WlanScan", 1)]))
+        # No adapter listens, so there is nothing to wait for.
+        self.assertEqual(self.look([quiet], fresh=True, scans=5)[1], [])
+        self.assertNotIn(("WlanScan", 0), self.look([quiet])[2])
+
+    def test_only_the_chosen_adapter_listens(self):
+        quiet = make_states(), make_points()
+        found, _, _ = self.look([quiet, quiet])
+        self.assertEqual(list(found.adapters.values()), ["Maker 0", "Maker 1"])
+        # Without the last one, as when it is not plugged in, all listen.
+        for chosen, used in ((list(found.adapters)[1], {1}), ("ff" * 16, {0, 1}), ("all", {0, 1})):
+            again, _, asked = self.look([quiet, quiet], fresh=True, chosen=chosen)
+            self.assertEqual((again.adapters, {number for _, number in asked}), (found.adapters, used))
 
     def test_why_there_is_nothing_to_show(self):
-        for answers, text in (([], wifi.NO_CARD), ([wifi.NOT_ALLOWED], wifi.NOT_ALLOWED), ([wifi.TURNED_OFF, "x"], wifi.TURNED_OFF)):
-            with self.subTest(text), self.assertRaises(WifiProblem) as caught:
-                self.look(answers)
-            self.assertEqual(str(caught.exception), text)
+        for answers, text in (([], wifi.NO_ADAPTER), ([wifi.NOT_ALLOWED], wifi.NOT_ALLOWED), ([wifi.TURNED_OFF, "x"], wifi.TURNED_OFF)):
+            with self.subTest(text):
+                found, _, _ = self.look(answers)
+                # The adapters show all the same, so that another one can be chosen.
+                self.assertEqual((found.problem, found.points, len(found.adapters)), (text, {}, len(answers)))
 
     def test_errors_in_words(self):
-        for error, text in ((5, "location"), (1062, "no Wi-Fi card"), (0x80342002, "turned off"), (87, "error 0x57")):
+        for error, text in ((5, "location"), (1062, "no Wi-Fi adapter"), (0x80342002, "turned off"), (87, "error 0x57")):
             with self.subTest(error), self.assertRaisesRegex(WifiProblem, text):
                 wifi.WifiService().check(error)
         self.assertIsNone(wifi.WifiService().check(0))
 
     def test_a_windows_without_wifi(self):
-        with mock.patch.object(ctypes, "WinDLL", side_effect=FileNotFoundError, create=True), self.assertRaises(WifiProblem) as caught:
-            with wifi.WifiService():
-                pass
-        self.assertEqual(str(caught.exception), wifi.NO_CARD)
+        with mock.patch.object(ctypes, "WinDLL", side_effect=FileNotFoundError, create=True), mock.patch.object(wifi, "WINDOWS", True):
+            self.assertEqual(look(None), Look({}, {}, wifi.NO_ADAPTER))
+
+
+# What nmcli prints about the network cards of a computer.
+ADAPTERS = "\n".join((
+    "GENERAL.DEVICE:eth0", "GENERAL.TYPE:ethernet", "GENERAL.VENDOR:", "GENERAL.PRODUCT:", "",
+    "GENERAL.DEVICE:wlan0", "GENERAL.TYPE:wifi", "GENERAL.VENDOR:", "GENERAL.PRODUCT:", "",
+    "GENERAL.DEVICE:wlp2s0", "GENERAL.TYPE:wifi", "GENERAL.VENDOR:Intel Corporation", "GENERAL.PRODUCT:Wi-Fi 6 AX200", "",
+    "GENERAL.DEVICE:p2p-dev-wlan0", "GENERAL.TYPE:wifi-p2p", "GENERAL.VENDOR:", "GENERAL.PRODUCT:", ""))
 
 
 class TestLinux(unittest.TestCase):
     """The answers of nmcli, NetworkManager 1.52."""
 
-    def look(self, cards="wifi:connected\nethernet:connected\n", networks="", fresh=True):
-        answers = {"device wifi": networks, "connection": "Anna Home:802-11-wireless\nWired connection 1:802-3-ethernet\n", "device": cards}
+    def look(self, state="connected", networks="", fresh=True, chosen="all", adapters=ADAPTERS):
+        """Looks with two adapters, of which the second has this state. Returns what it found, and the commands."""
+        answers = {"device wifi": networks, "device show": adapters, "DEVICE,STATE": f"wlan0:unavailable\nwlp2s0:{state}\neth0:connected\n",
+                   "connection": "Anna Home:802-11-wireless\nWired connection 1:802-3-ethernet\n"}
         asked = []
 
         def run(command, **_):
             asked.append(command)
             return mock.Mock(stdout=next(answer for words, answer in answers.items() if words in " ".join(command)))
 
-        with mock.patch.object(wifi.shutil, "which", return_value="nmcli"), mock.patch.object(wifi.subprocess, "run", run):
-            return look_linux(fresh), asked
+        with mock.patch.object(wifi.shutil, "which", return_value="nmcli"), mock.patch.object(wifi.subprocess, "run", run), \
+                mock.patch.object(wifi, "WINDOWS", False):
+            return look(None, fresh, chosen), asked
 
     def test_networks(self):
-        points, asked = self.look(networks="\n".join((
+        found, asked = self.look(networks="\n".join((
             r" :3C\:84\:6A\:5E\:10\:02:Anna Home:2437 MHz:96:WPA2 WPA3:(none):pair_ccmp group_ccmp psk sae",
             r"*:3C\:84\:6A\:5E\:10\:03:Anna Home:5180 MHz:86:WPA2 WPA3:(none):pair_ccmp group_ccmp psk sae",
             r" :28\:C8\:7A\:02\:BE\:44:a\:b\\:2452 MHz:49:WPA1 WPA2:pair_tkip group_tkip psk:pair_ccmp group_tkip psk",
@@ -226,7 +253,7 @@ class TestLinux(unittest.TestCase):
             r" :00\:1B\:2A\:90\:4E\:62:eduroam:5240 MHz:38:WPA2 802.1X:(none):pair_ccmp group_ccmp 802.1X",
         )) + "\n")
         self.assertEqual([(point.mac[-2:], point.name, point.frequency, point.signal, point.security, point.tkip, point.state)
-                          for point in points.values()], [
+                          for point in found.points.values()], [
             ("02", "Anna Home", 2437, 96, ("WPA2", "WPA3"), False, "saved"),
             ("03", "Anna Home", 5180, 86, ("WPA2", "WPA3"), False, "connected"),
             ("44", "a:b\\", 2452, 49, ("WPA", "WPA2"), True, ""),
@@ -236,16 +263,23 @@ class TestLinux(unittest.TestCase):
         self.assertEqual(asked[-1][-2:], ["--rescan", "yes"])
         self.assertEqual(self.look(fresh=False)[1][-1][-2:], ["--rescan", "no"])
 
+    def test_adapters(self):
+        found, asked = self.look()
+        self.assertEqual(found.adapters, {"wlan0": "wlan0", "wlp2s0": "wlp2s0: Intel Corporation Wi-Fi 6 AX200"})
+        self.assertNotIn("ifname", asked[-1])
+        self.assertEqual(self.look(chosen="wlp2s0")[1][-1][-4:], ["ifname", "wlp2s0", "--rescan", "yes"])
+        self.assertNotIn("ifname", self.look(chosen="wlan9")[1][-1])
+
     def test_lines(self):
         self.assertEqual(split_line(r"a\:b:\\:c")[:3], ["a:b", "\\", "c"])
 
     def test_why_there_is_nothing_to_show(self):
-        for cards, text in (("ethernet:connected\n", wifi.NO_CARD), ("wifi:unavailable\n", wifi.TURNED_OFF)):
-            with self.subTest(text), self.assertRaises(WifiProblem) as caught:
-                self.look(cards)
-            self.assertEqual(str(caught.exception), text)
-        with mock.patch.object(wifi.shutil, "which", return_value=None), self.assertRaisesRegex(WifiProblem, "NetworkManager"):
-            look_linux(True)
+        for changes, text in (({"adapters": ADAPTERS.split("\n\n")[0]}, wifi.NO_ADAPTER), ({"state": "unavailable"}, wifi.TURNED_OFF),
+                              ({"chosen": "wlan0"}, wifi.TURNED_OFF), ({}, "")):
+            with self.subTest(text):
+                self.assertEqual(self.look(**changes)[0].problem, text)
+        with mock.patch.object(wifi.shutil, "which", return_value=None), mock.patch.object(wifi, "WINDOWS", False):
+            self.assertIn("NetworkManager", look(None).problem)
         for error, text in ((subprocess.TimeoutExpired("nmcli", 30), "timed out"),
                             (subprocess.CalledProcessError(8, "nmcli", stderr="Error: NetworkManager is not running.\n"), "is not running")):
             with mock.patch.object(wifi.subprocess, "run", side_effect=error), self.assertRaisesRegex(WifiProblem, text):

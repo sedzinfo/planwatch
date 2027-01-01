@@ -5,10 +5,13 @@ To find the devices, an empty packet goes to every address of the network, so th
 needs no sudo and no administrator. This comes from lan_watch.py of shell_scripts.
 """
 
+import ctypes
 import ipaddress
 import re
 import socket
+import struct
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -17,6 +20,16 @@ from planwatch.helpers import WINDOWS, format_mac
 
 # The seconds that the answers to a scan take: the system asks three times, a second apart.
 ANSWER_TIME = 4
+# A router or an access point that is plugged in with its address from the factory is on the network, but often
+# outside its range. An old router that serves as an access point is the usual case. These are such addresses, and the
+# seconds to wait for an answer.
+FACTORY = (
+    "192.168.0.1", "192.168.0.50", "192.168.0.100", "192.168.0.254", "192.168.1.1", "192.168.1.2", "192.168.1.20",
+    "192.168.1.245", "192.168.1.254", "192.168.2.1", "192.168.3.1", "192.168.8.1", "192.168.10.1", "192.168.11.1",
+    "192.168.31.1", "192.168.50.1", "192.168.68.1", "192.168.86.1", "192.168.88.1", "192.168.100.1", "192.168.178.1",
+    "10.0.0.1", "10.0.0.138", "10.0.1.1", "10.1.1.1",
+)
+FACTORY_TIME = 1.5
 # An address where nothing is. Connecting to it sends nothing: it only makes the system choose an adapter.
 NOWHERE = "192.0.2.1"
 MAC = r"(?<![0-9A-Fa-f-])(?:[0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}(?![0-9A-Fa-f-])"
@@ -28,7 +41,7 @@ class Connection(NamedTuple):
     """The network that this computer is on. mac and gateway are empty when they are not known.
 
     cards has the MAC addresses of all network cards of this computer, as its Wi-Fi can be on the network next
-    to the cable.
+    to the cable. adapter is the name of the one that is used, such as eth0, on Linux.
     """
 
     network: ipaddress.IPv4Network
@@ -36,6 +49,7 @@ class Connection(NamedTuple):
     mac: str
     gateway: str
     cards: tuple = ()
+    adapter: str = ""
 
 
 def run(*command):
@@ -93,7 +107,7 @@ def find_connection():
         text = run("ipconfig", "/all")
         mask, mac = read_ipconfig(text, own)
         cards = [format_mac(card) for card in re.findall(MAC, text)]
-        gateway = read_route_print(run("route", "-4", "print", "0.0.0.0"), own)
+        gateway, adapter = read_route_print(run("route", "-4", "print", "0.0.0.0"), own), ""
     else:
         mask = read_ip_addr(run("ip", "-4", "addr"), own)
         gateway, adapter = read_ip_route(run("ip", "-4", "route", "get", NOWHERE))
@@ -106,7 +120,7 @@ def find_connection():
         return None
     if not 20 <= network.prefixlen <= 30:
         return None
-    return Connection(network, own, mac, gateway, tuple(sorted({mac, *cards} - {"", *NO_MACS})))
+    return Connection(network, own, mac, gateway, tuple(sorted({mac, *cards} - {"", *NO_MACS})), adapter)
 
 
 def read_arp(text):
@@ -114,11 +128,11 @@ def read_arp(text):
     return [(ip, format_mac(mac)) for ip, mac in re.findall(r"(\d+\.\d+\.\d+\.\d+)\s+(" + MAC + ")", text)]
 
 
-def read_proc_arp(text):
-    """Returns the pairs of IP and MAC addresses in /proc/net/arp of Linux."""
+def read_proc_arp(text, adapter=""):
+    """Returns the pairs of IP and MAC addresses in /proc/net/arp of Linux, of one adapter or of all."""
     rows = [line.split() for line in text.splitlines()[1:]]
     # 0x0: asked, but no answer.
-    return [(row[0], format_mac(row[3])) for row in rows if len(row) > 3 and row[2] != "0x0"]
+    return [(row[0], format_mac(row[3])) for row in rows if len(row) > 5 and row[2] != "0x0" and adapter in ("", row[5])]
 
 
 def read_table():
@@ -126,6 +140,43 @@ def read_table():
     if WINDOWS:
         return read_arp(run("arp", "-a"))
     return read_proc_arp(Path("/proc/net/arp").read_text(encoding="ascii"))
+
+
+def ask_windows(address, own, answers):
+    """Asks who has an address, with the adapter that has the address own, and adds the pair to answers.
+
+    Without an answer it takes up to 4 seconds.
+    """
+    mac, size = (ctypes.c_uint8 * 6)(), ctypes.c_uint32(6)
+    places = (struct.unpack("<L", socket.inet_aton(ip))[0] for ip in (address, own))
+    if not ctypes.WinDLL("iphlpapi").SendARP(*places, mac, ctypes.byref(size)):
+        answers.append((address, bytes(mac).hex(":")))
+
+
+def ask_outside(connection, wait):
+    """Returns the IP and MAC addresses, in pairs, of what answers at an address of FACTORY outside the range.
+
+    The system would send a packet for these to the router, so the question has to name the adapter.
+    """
+    addresses = [address for address in FACTORY if ipaddress.ip_address(address) not in connection.network]
+    if WINDOWS:
+        answers = []
+        for address in addresses:
+            threading.Thread(target=ask_windows, args=(address, connection.ip, answers), daemon=True).start()
+        wait(FACTORY_TIME)
+        return list(answers)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        try:
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, connection.adapter.encode())
+            sender.setsockopt(socket.SOL_SOCKET, socket.SO_DONTROUTE, 1)
+            for address in addresses:
+                sender.sendto(b"", (address, 9))
+        except OSError:
+            # Before Linux 5.7 only root may name the adapter.
+            return []
+    wait(FACTORY_TIME)
+    table = read_proc_arp(Path("/proc/net/arp").read_text(encoding="ascii"), connection.adapter)
+    return [(ip, mac) for ip, mac in table if ip in addresses]
 
 
 def scan(connection, wait=time.sleep, rounds=1):
@@ -147,6 +198,11 @@ def scan(connection, wait=time.sleep, rounds=1):
             for ip, mac in read_table():
                 if mac not in NO_MACS and ipaddress.ip_address(ip) in connection.network:
                     found.setdefault(mac, set()).add(ip)
+    # Many routers have other addresses next to the one in the range, which is the one that counts.
+    inside = {*found, *connection.cards, *NO_MACS}
+    for ip, mac in ask_outside(connection, wait):
+        if mac not in inside:
+            found.setdefault(mac, set()).add(ip)
     return {mac: sorted(ips, key=ipaddress.ip_address) for mac, ips in found.items()}
 
 
