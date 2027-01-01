@@ -1,0 +1,42 @@
+name: Build Windows executable
+
+on:
+  push:                                           # every push, to any branch
+  workflow_dispatch:                              # also allows a manual run from the Actions tab
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-exe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Test the app
+        run: python -m unittest -v
+
+      # build_exe.ps1 builds LanWatch.exe as on a PC, with PyInstaller installed from source, so that its
+      # bootloader (the start-up code of the .exe) is compiled here: antivirus programs often flag the prebuilt
+      # bootloader, which malware uses as well. Then it starts the app, which uses each of its parts once with
+      # made-up devices, and closes. A failure fails the build
+      - name: Build and smoke test the executable
+        shell: pwsh
+        timeout-minutes: 20
+        run: ./build_exe.ps1 -CompileBootloader -SmokeTest
+
+      # the .exe is kept on the page of the run, under Artifacts; older builds are of no use after a while
+      - uses: actions/upload-artifact@v7
+        with:
+          name: LanWatch-windows
+          path: LanWatch.exe
+          retention-days: 30

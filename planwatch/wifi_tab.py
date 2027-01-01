@@ -1,0 +1,224 @@
+"""The tab of the Wi-Fi networks around this computer: their table, and what is known about the chosen one."""
+
+import os
+import time
+import tkinter as tk
+from tkinter import ttk
+
+from planwatch.devices import TRUSTED, UNTRUSTED
+from planwatch.helpers import join_model
+from planwatch.identify import is_private
+from planwatch.security import WARNING
+from planwatch.table import Table
+from planwatch.wifi import NOT_ALLOWED, WifiProblem, count_neighbors, describe_security, get_band, get_channel, get_wifi_notes
+
+# The columns of the table: the heading, and the width and the least width at 100% size.
+WIFI_COLUMNS = {
+    "name": ("Name", 200, 110),
+    "state": ("Known", 90, 84),
+    "security": ("Security", 150, 120),
+    "signal": ("Signal", 76, 66),
+    "band": ("Band", 76, 68),
+    "channel": ("Channel", 84, 76),
+    "standard": ("Standard", 90, 84),
+    "mac": ("MAC address", 136, 130),
+    "maker": ("Manufacturer", 190, 90),
+    "model": ("Make and model", 170, 106),
+}
+# What this computer knows about a network, in the order in which it is sorted.
+STATES = ("connected", "yours", "saved", "")
+
+
+class WifiTab:
+    """The table of the networks, and a message in its place when there are none.
+
+    It looks only while it shows, as often as the app looks for devices. While a card listens on the other channels
+    its own network has to wait, and Windows shows each time that an app uses the location.
+    """
+
+    def __init__(self, app, place, look):
+        """Makes the tab. look(fresh) returns the access points by MAC address, as look() in wifi.py."""
+        self.app, self.look = app, look
+        # The access points, and the devices on the network that some of them belong to, both by MAC address.
+        self.points, self.owners = {}, {}
+        self.problem = ""
+        self.looking = False
+        # How many looks there were. The first shows what the system knows already, and the next ones listen.
+        self.looks = 0
+        # When the next look starts and when the last one ended, by the clock of time.monotonic(), and its time.
+        self.next_look = self.last_end = 0
+        self.last_look = ""
+        self.table = Table(place, app, WIFI_COLUMNS, ("signal", True), selectmode="browse")
+        self.table.bind("<<TreeviewSelect>>", lambda event: app.show_details())
+        app.add_menu(self.table, (("Copy details", self.copy_chosen), ("Copy MAC address", self.copy_mac)))
+        self.message = app.paint(tk.Frame(self.table), bg="card")
+        self.message_text = app.add_label(self.message, "card", "muted", justify="center", wraplength=app.scale(520))
+        self.message_text.pack()
+        self.message_button = ttk.Button(self.message, text="Open the settings", style="Accent.TButton", command=self.open_settings)
+
+    ############################################################################
+    # The looks
+
+    def open(self):
+        """Looks again when the tab opens, unless it just did."""
+        if time.monotonic() - self.last_end > 10:
+            self.look_now()
+
+    def look_now(self):
+        """Starts a look, without waiting until it is time."""
+        self.next_look = 0
+
+    def plan_look(self):
+        """Works out when the next look starts: after the interval of the app, or soon when there is a problem."""
+        self.next_look = self.last_end + (5 if self.problem else self.app.every or float("inf"))
+
+    def tick(self, now):
+        """Starts a look when it is time, but only while the tab shows."""
+        app = self.app
+        if self.looking or now < self.next_look or app.filter != "wifi" or not (app.quiet or app.root.winfo_viewable()):
+            return
+        self.looking = True
+        app.worker.add_apart("wifi", self.look, self.looks > 0)
+        app.show_state()
+
+    def take(self, points, error):
+        """Takes in what a look found."""
+        self.looking = False
+        self.looks += 1
+        self.points = points or {}
+        self.problem = "" if not error else str(error) if isinstance(error, WifiProblem) else f"The networks can't be shown: {error}"
+        self.last_end, self.last_look = time.monotonic(), time.strftime("%H:%M:%S")
+        self.plan_look()
+        if self.looks == 1 and not error:
+            self.look_now()
+
+    ############################################################################
+    # What shows
+
+    def get_maker(self, mac):
+        """Returns the maker of an access point. One that made up its address can have a sister in the same machine."""
+        sisters = (other for other in (*self.points, *self.app.registry.devices) if other[3:14] == mac[3:14])
+        return next(filter(None, map(self.app.registry.makers.find, (mac, *sisters))), "") \
+            or ("private address" if is_private(mac) else "unknown")
+
+    def get_notes(self, point):
+        """Returns what about an access point matters for security."""
+        return get_wifi_notes(point, self.points.values(), self.owners)
+
+    def describe(self, point):
+        """Returns the texts of an access point for the columns of the table."""
+        owner = self.owners.get(point.mac)
+        warnings = [short for level, short, _ in self.get_notes(point) if level == WARNING]
+        return {
+            "name": point.name or "(hidden)",
+            "state": "yours" if owner and owner.trust == TRUSTED and point.state != "connected" else point.state,
+            "security": "\u26a0 " + ", ".join(warnings) if warnings else describe_security(point.security),
+            "signal": f"{point.signal}%",
+            "band": get_band(point.frequency),
+            "channel": str(get_channel(point.frequency)),
+            "standard": point.standard,
+            "mac": point.mac,
+            "maker": self.get_maker(point.mac),
+            "model": join_model(point.make, point.model),
+        }
+
+    def get_rows(self):
+        """Returns the access points that the search lets through, in order, with their texts."""
+        words = self.app.query.get().lower().split()
+        rows = [(point, self.describe(point)) for point in self.points.values()]
+        rows = [(point, texts) for point, texts in rows if all(word in " ".join(texts.values()).lower() for word in words)]
+        column, backward = self.table.sorting
+
+        def get_key(row):
+            point, texts = row
+            first = {
+                "signal": point.signal,
+                "band": point.frequency,
+                "channel": point.frequency,
+                "state": STATES.index(texts["state"]),
+                "security": (not texts["security"].startswith("\u26a0"), texts["security"]),
+            }.get(column, texts[column].lower())
+            return first, -point.signal
+
+        return sorted(rows, key=get_key, reverse=backward)
+
+    def refresh(self):
+        """Brings the table up to date, and the message in its place."""
+        # The addresses of one machine differ only at their ends, as its maker gives it a few in a row.
+        devices = {device.mac[3:14]: device for device in self.app.registry.devices.values()}
+        self.owners = {mac: devices[mac[3:14]] for mac in self.points if mac[3:14] in devices}
+        self.table.fill([(point.mac, texts, UNTRUSTED if texts["security"].startswith("\u26a0") else "")
+                         for point, texts in self.get_rows()])
+        if self.points:
+            self.message.place_forget()
+            return
+        self.message_text.configure(text=self.problem or ("No Wi-Fi network is in reach." if self.looks > 1
+                                                          else "Looking for the Wi-Fi networks around you"))
+        if self.problem == NOT_ALLOWED:
+            self.message_button.pack(pady=(self.app.scale(12), 0))
+        else:
+            self.message_button.pack_forget()
+        self.message.place(relx=0.5, rely=0.5, anchor="center")
+
+    def get_state(self):
+        """Returns how the looks go, for the line under the title."""
+        if not self.points:
+            return "No Wi-Fi networks to show" if self.problem or self.looks > 1 else "Looking for the Wi-Fi networks around you"
+        names = {point.name or point.mac for point in self.points.values()}
+        state = f"{len(names)} Wi-Fi network{'s' if len(names) != 1 else ''} in reach, from {len(self.points)} access " \
+                f"point{'s' if len(self.points) != 1 else ''}. Last look at {self.last_look}"
+        if self.looking or self.next_look <= time.monotonic():
+            return state + ", looking now"
+        if self.app.every >= 300:
+            state += time.strftime(", the next at %H:%M", time.localtime(time.time() + self.next_look - time.monotonic()))
+        return state
+
+    def get_facts(self, point):
+        """Returns what is known about an access point, as pairs of a name and a value."""
+        texts, owner = self.describe(point), self.owners.get(point.mac)
+        neighbors = count_neighbors(point, self.points.values())
+        shared = f"shared with {neighbors} other{'s' if neighbors > 1 else ''}" if neighbors else "not shared"
+        facts = (
+            ("MAC address", point.mac),
+            ("Manufacturer", texts["maker"]),
+            ("Make and model", texts["model"]),
+            ("Belongs to", owner and ", ".join(filter(None, (self.app.registry.describe(owner)["name"], *owner.ips)))),
+            ("Signal", texts["signal"] + (f", {point.level} dBm" if point.level else "")),
+            ("Channel", f"{texts['channel']} ({texts['band']}), {shared}"),
+            ("Standard", point.standard),
+            ("Security", describe_security(point.security)),
+            ("Devices on it", point.load and f"{point.load[0]}, and the channel is {point.load[1]}% busy"),
+            ("Known", {"connected": "this computer is connected to it", "saved": "saved on this computer"}.get(point.state)),
+        )
+        return [(name, value) for name, value in facts if value]
+
+    def get_card(self):
+        """Returns what the bottom of the window shows about the chosen one: name, state, facts and notes."""
+        point = self.get_chosen()
+        if not point:
+            return "No network chosen", "Choose one in the table", (), ()
+        texts = self.describe(point)
+        state = ", ".join(filter(None, (texts["state"], describe_security(point.security), texts["signal"])))
+        return texts["name"], state[0].upper() + state[1:], self.get_facts(point), self.get_notes(point)
+
+    ############################################################################
+    # What the user does
+
+    def get_chosen(self):
+        """Returns the chosen access point, or None."""
+        return next((self.points[mac] for mac in self.table.selection() if mac in self.points), None)
+
+    def copy_chosen(self):
+        """Copies what is known about the chosen access point."""
+        if self.get_chosen():
+            name, _, facts, notes = self.get_card()
+            self.app.copy("\n".join([name, *(f"{name}: {value}" for name, value in facts), *(text for _, _, text in notes)]))
+
+    def copy_mac(self):
+        """Copies the MAC address of the chosen access point."""
+        if self.get_chosen():
+            self.app.copy(self.get_chosen().mac)
+
+    def open_settings(self):
+        """Opens the page of the Windows settings where apps get to use the location."""
+        os.startfile("ms-settings:privacy-location")

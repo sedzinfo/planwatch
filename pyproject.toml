@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "planwatch"
+version = "0.1.0"
+description = "A window that shows the devices on your network and warns when a new one joins"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+authors = [{ name = "Dimitrios Zacharatos", email = "dzacharatos@hotmail.com" }]
+keywords = ["network", "security", "devices", "tkinter"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: System :: Networking :: Monitoring",
+]
+
+[project.urls]
+Homepage = "https://github.com/sedzinfo/planwatch"
+
+# The command opens the window without a console.
+[project.gui-scripts]
+planwatch = "planwatch.app:main"
+
+[tool.setuptools.packages.find]
+include = ["planwatch*"]

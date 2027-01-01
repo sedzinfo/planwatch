@@ -1,0 +1,248 @@
+"""The app with made-up devices and Wi-Fi networks: to try it, for the pictures of the README, and for the smoke
+test of the .exe.
+
+It scans nothing and writes nothing. The names of the makers are real, the devices are not.
+"""
+
+import ipaddress
+import sys
+import tempfile
+import time
+import tkinter as tk
+from pathlib import Path
+
+from planwatch.app import TITLE, App
+from planwatch.devices import NEW, TRUSTED, UNTRUSTED, Device, Registry
+from planwatch.helpers import WINDOWS
+from planwatch.network import Connection
+from planwatch.security import describe_port
+from planwatch.tray import Tray
+from planwatch.wifi import AccessPoint
+from planwatch.worker import Worker
+
+CONNECTION = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.10", "04:7c:16:2b:90:11", "192.168.1.1")
+
+
+def make_facts(name="", make="", model="", services=(), ports=(), source="mDNS", page=""):
+    """Returns what identify() would find about a device."""
+    return {"names": {source: name} if name else {}, "make": make, "model": model, "services": list(services),
+            "types": [], "ports": {str(port): "" for port in ports}, "silent": False, "page": page}
+
+
+# The last number of the IP address, the MAC address, whether it is trusted, the name that the user gave it, the
+# maker of its network card, and what it is.
+DEVICES = (
+    (1, "3c:84:6a:5e:10:01", TRUSTED, "", "TP-Link Systems Inc",
+     make_facts("Archer AX55", "TP-Link", "Archer AX55", ports=(53, 80, 443), source="UPnP")),
+    (10, "04:7c:16:2b:90:11", TRUSTED, "", "Micro-Star INTL CO., LTD.",
+     make_facts("DESKTOP-ANNA", ports=(139, 445), source="NetBIOS")),
+    (12, "a4:83:e7:41:c2:09", TRUSTED, "", "Apple, Inc.",
+     make_facts("Anna's MacBook Air", "", "Mac14,2", ("_airplay._tcp", "_companion-link._tcp"))),
+    (15, "d6:1f:92:0a:7b:c3", TRUSTED, "Anna's phone", "", make_facts(ports=(62078,))),
+    (20, "54:60:09:c8:33:a7", TRUSTED, "", "Google, Inc.",
+     make_facts("Living Room TV", "Google", "Chromecast Ultra", ("_googlecast._tcp",), (8009, 8443))),
+    (25, "9c:7b:ef:19:62:d0", TRUSTED, "", "Hewlett Packard",
+     make_facts("HP LaserJet Pro M404dn", "HP", "LaserJet Pro M404dn", ("_ipp._tcp", "_pdl-datastream._tcp"),
+                (80, 443, 515, 631, 9100))),
+    (30, "00:11:32:a5:4e:18", TRUSTED, "", "Synology Incorporated",
+     make_facts("DiskStation", "Synology", "DS220+", ("_smb._tcp", "_http._tcp"), (22, 80, 443, 445, 5000, 5001))),
+    (31, "d8:3a:dd:60:71:b2", TRUSTED, "", "Raspberry Pi Trading Ltd",
+     make_facts("raspberrypi", services=("_ssh._tcp",), ports=(22,), source="host")),
+    (40, "ec:b5:fa:07:d3:5c", TRUSTED, "", "Philips Lighting BV",
+     make_facts("Hue Bridge", "Signify", "Hue Bridge 2015", ("_hue._tcp",), (80, 443), "UPnP")),
+    (52, "44:19:b6:8d:20:f4", UNTRUSTED, "", "Hangzhou Hikvision Digital Technology Co.,Ltd.",
+     make_facts("IP camera", "", "DS-2CD2043", ports=(23, 80, 554), source="UPnP")),
+    (57, "a0:20:a6:3b:77:e1", NEW, "", "Espressif Inc.", make_facts("ESP_3B77E1", ports=(80,), source="DNS")),
+)
+# This one joins while the demo runs.
+LATE = (63, "7e:52:c4:9d:08:36", NEW, "", "", make_facts("Galaxy-S24", source="DNS"))
+MAPPINGS = [{"protocol": "TCP", "outside": "5001", "ip": "192.168.1.30", "port": "5001", "text": "DSM"}]
+# The access points around, and the makers of their cards. The first two are in the router, and the third is an
+# imitation of them.
+SAFE = ("WPA2", "WPA3")
+ACCESS_POINTS = (
+    ("", AccessPoint("3c:84:6a:5e:10:02", "Anna Home", 96, 2437, SAFE, -46, "Wi-Fi 6", make="TP-Link", model="Archer AX55",
+                     load=(4, 31), state="saved")),
+    ("", AccessPoint("3c:84:6a:5e:10:03", "Anna Home", 86, 5180, SAFE, -55, "Wi-Fi 6", make="TP-Link", model="Archer AX55",
+                     load=(5, 12), state="saved")),
+    ("Espressif Inc.", AccessPoint("a0:20:a6:71:0c:3e", "Anna Home", 71, 2412, (), -64, "Wi-Fi 4")),
+    ("", AccessPoint("9e:7b:ef:19:62:d1", "DIRECT-d0-HP M404 LaserJet", 79, 2437, ("WPA2",), -59, "Wi-Fi 4", wps=True,
+                     make="HP", model="LaserJet Pro M404dn")),
+    ("AVM GmbH", AccessPoint("3c:a6:2f:40:8b:17", "FRITZ!Box 7590 KL", 64, 2462, SAFE, -68, "Wi-Fi 6", load=(7, 44))),
+    ("AVM GmbH", AccessPoint("3c:a6:2f:40:8b:18", "FRITZ!Box 7590 KL", 42, 5500, SAFE, -79, "Wi-Fi 6", load=(3, 9))),
+    ("Ubiquiti Inc", AccessPoint("78:8a:20:c3:5f:90", "Corner Cafe", 58, 2412, (), -71, "Wi-Fi 5", load=(11, 62))),
+    ("", AccessPoint("7a:8a:20:c3:5f:90", "Corner Cafe staff", 57, 2412, ("WPA2",), -71, "Wi-Fi 5")),
+    ("Cisco-Linksys, LLC", AccessPoint("48:f8:b3:02:be:44", "Linksys04417", 49, 2452, ("WPA", "WPA2"), -75, "Wi-Fi 4",
+                                       tkip=True, wps=True, make="Linksys", model="E1200")),
+    ("Cisco Systems, Inc", AccessPoint("00:1b:2a:90:4e:62", "eduroam", 38, 5240, ("WPA2", "802.1X"), -81, "Wi-Fi 6")),
+    ("NETGEAR", AccessPoint("20:e5:2a:0d:71:c8", "grandpa", 33, 2452, ("WEP",), -84, "802.11g")),
+    ("", AccessPoint("aa:5f:81:3c:e0:17", "", 27, 5180, ("WPA2",), -86, "Wi-Fi 5")),
+)
+IMITATION = ACCESS_POINTS[2][1].mac
+
+
+class DemoMakers:
+    """The makers of the made-up network cards."""
+
+    def find(self, mac):
+        """Returns the maker of a network card."""
+        makers = {mac: maker for _, mac, _, _, maker, _ in DEVICES}
+        makers.update((point.mac, maker) for maker, point in ACCESS_POINTS)
+        return makers.get(mac, "")
+
+
+def make_registry():
+    """Returns a list with the made-up devices, as after a month of use."""
+    registry = Registry(None, DemoMakers())
+    now = time.time()
+    registry.created = now - 30 * 24 * 3600
+    registry.routers = [DEVICES[0][1]]
+    for number, mac, trust, label, _, facts in DEVICES:
+        since = registry.created if trust == TRUSTED else now - 2 * 24 * 3600
+        registry.devices[mac] = Device(mac, trust, label, [f"192.168.1.{number}"], [], since, now - 60, dict(facts),
+                                       now - 3600, list(facts["ports"]))
+    registry.record("started", now=now - 2 * 24 * 3600)
+    registry.record("new device", registry.devices[DEVICES[10][1]], now=now - 2 * 24 * 3600 + 3000)
+    registry.record("port opened", registry.devices[DEVICES[9][1]], describe_port(23), now - 7000)
+    return registry
+
+
+def make_look(joins):
+    """Returns a function that gives a scan, in which one more device shows up after so many scans."""
+    scans = []
+
+    def look(rounds):
+        scans.append(rounds)
+        shown = DEVICES + ((LATE,) if len(scans) > joins else ())
+        return CONNECTION, {mac: [f"192.168.1.{number}"] for number, mac, *_ in shown}
+
+    return look
+
+
+def identify_demo(connection, devices, ports):
+    """Returns what the made-up devices are, as identify() does."""
+    return {mac: facts for _, mac, _, _, _, facts in (*DEVICES, LATE) if mac in devices}, MAPPINGS
+
+
+def look_wifi_demo(fresh):
+    """Returns the made-up access points, as look() in wifi.py does."""
+    return {point.mac: point for _, point in ACCESS_POINTS}
+
+
+def start_demo(joins, every, quiet=False, with_tray=False):
+    """Returns the app with the made-up devices."""
+    worker = Worker()
+    worker.start()
+    tray = Tray(TITLE) if with_tray and WINDOWS else None
+    if tray:
+        tray.open()
+    return App(tk.Tk(), make_registry(), worker, make_look(joins), identify_demo, look_wifi_demo, tray, every, quiet)
+
+
+def run_demo():
+    """Shows the app with the made-up devices until it is closed. Returns the exit code."""
+    app = start_demo(joins=2, every=4)
+    app.root.protocol("WM_DELETE_WINDOW", app.quit)
+    app.show()
+    app.root.mainloop()
+    return 0
+
+
+def run_smoke_test(quiet=False):
+    """Uses every part of the app once, with the made-up devices. Returns 0, or 1 after an error.
+
+    The build workflow starts the .exe with --smoke-test.
+    """
+    app = start_demo(joins=1, every=0.5, quiet=quiet, with_tray=True)
+    root, errors = app.root, []
+    root.report_callback_exception = lambda kind, error, trace: errors.append(error)
+    app.show()
+    late = LATE[1]
+    place = tempfile.TemporaryDirectory()
+    log = Path(place.name) / "log.csv"
+    app.ask_log_file = lambda: str(log)
+    # The clipboard stays as it is.
+    copied = []
+    app.copy = copied.append
+
+    def check(fits, what):
+        if not fits:
+            errors.append(AssertionError(what))
+
+    def use_table():
+        check(len(app.table.get_children()) >= len(DEVICES), "the devices are in the table")
+        for name in app.filter_buttons:
+            app.filter_buttons[name].invoke()
+        app.filter_buttons["all"].invoke()
+        for column in ("ip", "ip", "last", "security", "trust"):
+            app.table.sort_by(column)
+        app.query.set("camera")
+        check(len(app.table.get_children()) == 1, "the search finds the camera")
+        app.choose([DEVICES[9][1]])
+
+    def use_details():
+        check("Telnet" in app.texts[1].get("1.0", "end"), "the camera has a warning about Telnet")
+        app.label.insert(0, "Garage camera")
+        app.save_label()
+        check(app.registry.devices[DEVICES[9][1]].get_name() == "Garage camera", "the camera has its new name")
+        app.buttons["Trust"].invoke()
+        app.buttons["Check now"].invoke()
+        app.buttons["Copy"].invoke()
+        app.copy_list()
+        check("Garage camera" in copied[-1], "the list is copied")
+        # The switch for the start after a login does nothing here, as the demo has no folder.
+        for switch in app.switches.values():
+            switch.turn()
+            root.update_idletasks()
+        check("Garage camera" in log.read_text(encoding="utf-8-sig"), "the log file has the devices")
+        app.interval.set(300)
+        app.set_interval()
+        check("5 minutes" in app.interval_button.cget("text"), "the interval is the chosen one")
+        app.every = 0.5
+        app.plan_scan()
+
+    def answer():
+        check(app.notice is not None, "the new device has a warning")
+        if app.notice:
+            app.notice.buttons["Trust"].invoke()
+        check(app.registry.devices[late].trust == TRUSTED, "the new device is trusted")
+        app.buttons["Forget"].invoke()
+        app.hide()
+        root.after(300, app.show)
+        root.after(600, app.filter_buttons["wifi"].invoke)
+
+    def use_wifi():
+        table = app.wifi.table
+        check(len(table.get_children()) == len(ACCESS_POINTS), "the Wi-Fi networks are in the table")
+        for column in ("name", "channel", "security", "state", "signal"):
+            table.sort_by(column)
+        table.selection_set(IMITATION)
+        app.show_details()
+        check("imitation" in app.texts[1].get("1.0", "end"), "the imitation of a network has a warning")
+        app.wifi.copy_chosen()
+        check("Espressif" in copied[-1], "the details of the network are copied")
+        app.copy_list()
+        check("eduroam" in copied[-1], "the networks are copied")
+        root.after(1000, app.quit)
+
+    def wait_for(fits, step, since=None):
+        # A computer with a lot to do needs longer, but the test must end.
+        since = since or time.monotonic()
+        if fits() or time.monotonic() - since > 20:
+            step()
+        else:
+            root.after(100, wait_for, fits, step, since)
+
+    wait_for(lambda: app.last_scan, use_table)
+    wait_for(lambda: app.table.selection(), use_details)
+    wait_for(lambda: app.notice and app.label.get(), answer)
+    wait_for(lambda: late in app.registry.devices and app.registry.devices[late].trust == TRUSTED and app.filter == "wifi"
+             and app.wifi.points, use_wifi)
+    root.after(60000, lambda: (check(False, "the test ended by itself"), root.destroy()))
+    root.mainloop()
+    place.cleanup()
+    for error in errors:
+        # The .exe has no console to write to.
+        if sys.stderr:
+            print(f"{type(error).__name__}: {error}", file=sys.stderr)
+    return 1 if errors else 0

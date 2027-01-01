@@ -1,0 +1,12 @@
+.RData
+.Rhistory
+__pycache__/
+# PyInstaller output (the executable is built by the workflow)
+build/
+dist/
+*.spec
+# What pip writes beside the code for an installed copy (pip install -e .)
+*.egg-info/
+# What build_exe.ps1 writes in the top folder: LanWatch.exe on Windows, LanWatch on other systems
+/LanWatch.exe
+/LanWatch
