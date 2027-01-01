@@ -2,8 +2,7 @@
 
 ## On GitHub
 
-- Push the graph of the Wi-Fi networks and the search for more names, then check the run of
-  [build-exe.yml](.github/workflows/build-exe.yml).
+- Push the smooth lines of the graph, then check the run of [build-exe.yml](.github/workflows/build-exe.yml).
 
 ## To check by hand
 

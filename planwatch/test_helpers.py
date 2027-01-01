@@ -1,6 +1,7 @@
 """Tests of the small parts: the texts and files, the thread for the work, the icon, and the start after a login. Run
 them with `python -m unittest planwatch.test_helpers` in the top folder of the repository."""
 
+import os
 import struct
 import sys
 import tempfile
@@ -139,9 +140,9 @@ class TestTray(unittest.TestCase):
 
 
 class TestAutostart(unittest.TestCase):
-    """The start after a login, with a key and a file that only these tests use."""
+    """The start after a login, with a key and a file that only these tests use, and each run of them has its own."""
 
-    KEY = r"Software\planwatch-test"
+    KEY = rf"Software\planwatch-test-{os.getpid()}"
 
     def setUp(self):
         place = tempfile.TemporaryDirectory()

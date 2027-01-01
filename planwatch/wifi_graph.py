@@ -245,8 +245,9 @@ class WifiGraph(tk.Canvas):
             arch = Arch(left, max(right, left + 1), min(self.get_y(point.signal), self.bottom - 1), self.bottom)
             self.arches[point.mac] = arch
             share = 0.28 if point == chosen else {"other": 0.07, "risky": 0.12, "known": 0.20}[kind]
+            color = mix(c["card"], self.hues[kind], share)
             for row in range(math.ceil(arch.top), arch.bottom):
-                self.picture.fill(row, *map(round, arch.get_sides(row + 0.5)), mix(c["card"], self.hues[kind], share))
+                self.picture.fill(row, *map(round, arch.get_sides(row + 0.5)), color)
         for point, kind in rows:
             quiet = kind == "other" and point != chosen
             line = self.arches[point.mac].find_line(s(3) if point == chosen else 1.3 * self.app.unit if quiet else s(2))

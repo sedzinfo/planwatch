@@ -169,7 +169,8 @@ Choose a network to see more: the device that it belongs to, how many devices ar
 which makes it easier to join, also for others.
 
 The buttons Table and Graph at the top choose how the networks show. In the graph, each access point is an arch
-over the channels that it uses, and the stronger its signal is, the higher the arch. Networks whose arches overlap
+over the channels that it uses, and the stronger its signal is, the higher the arch. The bands are side by side:
+2.4 GHz, 5 GHz and 6 GHz, each of them only when your adapter hears a network there. Networks whose arches overlap
 have to share the air, and that slows them down. If your router lets you choose the channel, take one with few
 arches over it. At 2.4 GHz take 1, 6 or 11: these three do not overlap. The networks that you know are blue, what is
 risky is red, and the others are gray. Point at an arch to see what it is, and click it to see all about it. Where
@@ -351,6 +352,7 @@ The package [planwatch](planwatch) has these parts:
 - [wifi.py](planwatch/wifi.py): finds the Wi-Fi networks in reach, and what matters about them for security;
 - [wifi_tab.py](planwatch/wifi_tab.py): the tab that shows them;
 - [wifi_graph.py](planwatch/wifi_graph.py): the graph in that tab;
+- [picture.py](planwatch/picture.py): draws its lines with smooth edges, which Tk can't;
 - [table.py](planwatch/table.py): what the tables of the devices and of the Wi-Fi networks share;
 - [devices.py](planwatch/devices.py): the list of devices, its file, the history and the log file. What is
   new, online or back after a while is decided here;
