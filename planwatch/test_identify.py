@@ -108,8 +108,11 @@ class TestTogether(unittest.TestCase):
 
 class TestDns(unittest.TestCase):
     def test_a_question_has_its_name(self):
-        packet = build_dns_query("_hue._tcp.local", PTR)
-        self.assertEqual(read_dns_name(packet, 12), ("_hue._tcp.local", len(packet) - 4))
+        for way, head, klass in (("mDNS", b"\0\0\0\0", b"\x80\x01"), ("LLMNR", b"\0\1\0\0", b"\0\1"), ("DNS", b"\0\1\1\0", b"\0\1")):
+            packet = build_dns_query("_hue._tcp.local", PTR, way)
+            with self.subTest(way):
+                self.assertEqual(read_dns_name(packet, 12), ("_hue._tcp.local", len(packet) - 4))
+                self.assertEqual((packet[:4], packet[-4:]), (head, b"\0\x0c" + klass))
 
     def test_a_name_can_go_on_earlier_in_the_packet(self):
         packet = make_name("tv.local") + b"\x03abc\xc0\x03"
@@ -181,8 +184,9 @@ class TestMdns(unittest.TestCase):
 
     def test_what_is_a_name(self):
         self.assertTrue(is_name("DS-2CD2043G0-I20200101AAWR123456789"))
-        self.assertFalse(is_name("1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f.agentdvr"))
-        self.assertFalse(is_name(""))
+        self.assertTrue(is_name("Android_Kitchen"))
+        for text in ("1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f.agentdvr", "Android_TQ4B7ZKM", "Android", "Android-2", "localhost", ""):
+            self.assertFalse(is_name(text), text)
 
 
 DESCRIPTION = b"""<?xml version="1.0"?><root xmlns="urn:schemas-upnp-org:device-1-0"><device>
@@ -334,6 +338,15 @@ class TestPorts(unittest.TestCase):
         packet, place = asked.call_args[0][1][0]
         self.assertEqual((place, packet[2:4], packet[-2:]), (("192.168.1.1", 53), b"\x01\x00", b"\x00\x01"))
 
+    def test_the_names_of_computers_that_speak_llmnr(self):
+        answers = [(make_answer(make_record("20.1.168.192.IN-ADDR.arpa", PTR, make_name("annas-laptop"))), "192.168.1.20"),
+                   # Nobody speaks for another device, nor about one that is not on the list.
+                   (make_answer(make_record("21.1.168.192.in-addr.arpa", PTR, make_name("fake"))), "192.168.1.66"),
+                   (make_answer(make_record("66.1.168.192.in-addr.arpa", PTR, make_name("other"))), "192.168.1.66")]
+        with mock.patch.object(identify_module, "ask_all", return_value=answers) as asked:
+            self.assertEqual(identify_module.ask_llmnr("192.168.1.11", ["192.168.1.20", "192.168.1.21"]), {"192.168.1.20": "annas-laptop"})
+        self.assertEqual([place for _, place in asked.call_args[0][1]], [("224.0.0.252", 5355)] * 2)
+
     def test_netbios(self):
         def make_row(name, kind, flags):
             return name.encode().ljust(15) + bytes([kind]) + struct.pack(">H", flags)
@@ -349,12 +362,13 @@ class TestIdentify(unittest.TestCase):
     DEVICES = {"04:7c:16:00:00:0c": ["192.168.1.11"], "3c:84:6a:00:00:01": ["192.168.1.1"],
                "b8:27:eb:00:00:14": ["192.168.1.20", "192.168.1.21"], "20:e5:2a:00:00:01": ["10.0.0.1", "192.168.0.1"]}
 
-    def identify(self, check_ports):
-        """Returns what identify() finds out from made-up answers."""
+    def identify(self, checked, **changes):
+        """Returns what identify() finds out from made-up answers, when it checks the ports of these devices."""
         answers = {
             "ask_mdns": lambda own, ips: self.assertNotIn("192.168.0.1", ips) or {"192.168.1.21": make_said(workstation=("raspberrypi [b8:27:eb:00:00:14]", {})),
                                           "192.168.1.11": {"host": "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f.agentdvr", "services": {}}},
             "ask_ssdp": lambda own: {("192.168.1.1", "http://192.168.1.1/a"), ("192.168.1.99", "http://192.168.1.99/a")},
+            "ask_llmnr": lambda own, ips: {"192.168.1.11": "desktop-anna"},
             "ask_netbios": lambda own, ips: {"192.168.1.11": "DESKTOP-ANNA"},
             "ask_dns": lambda own, servers, ips: {"192.168.1.20": " ".join(sorted(servers))},
             "check_port": lambda place: {("192.168.1.20", 22): "SSH-2.0", ("192.168.1.21", 80): "", ("192.168.1.21", 53): "",
@@ -364,15 +378,15 @@ class TestIdentify(unittest.TestCase):
                                                "controls": [("kind", "control")]},
             "read_mappings": lambda ip, controls: [ip, controls],
         }
-        with mock.patch.multiple(identify_module, **answers), mock.patch.object(socket, "gethostname", lambda: "MYPC"):
-            return identify(self.CONNECTION, self.DEVICES, check_ports)
+        with mock.patch.multiple(identify_module, **{**answers, **changes}), mock.patch.object(socket, "gethostname", lambda: "MYPC"):
+            return identify(self.CONNECTION, self.DEVICES, checked)
 
     def test_everything_is_put_together(self):
-        facts, mappings = self.identify(True)
+        facts, mappings = self.identify(list(self.DEVICES))
         self.assertEqual(list(facts), list(self.DEVICES))
         self.assertEqual(facts["b8:27:eb:00:00:14"], {
             # The router and the device with a DNS server of its own were asked for names.
-            "names": {"mDNS": "raspberrypi", "DNS": "192.168.1.1 192.168.1.21"}, "make": "", "model": "",
+            "names": {"mDNS": "raspberrypi", "DNS": "192.168.1.1 192.168.1.21"}, "make": "", "model": "", "system": "",
             "services": ["_workstation._tcp"], "types": [], "ports": {"22": "SSH-2.0", "53": "", "80": ""}, "page": "Home Assistant",
             "silent": False, "outside": False})
         # Nothing can be asked outside the range.
@@ -382,12 +396,28 @@ class TestIdentify(unittest.TestCase):
         self.assertEqual([(what["ports"], what["silent"]) for what in facts.values()][:2], [({}, True), ({}, False)])
         self.assertEqual(facts["3c:84:6a:00:00:01"]["model"], "AX55")
         # This computer knows its own name, and the one with a number of a program does not count.
-        self.assertEqual(facts["04:7c:16:00:00:0c"]["names"], {"system": "MYPC", "NetBIOS": "DESKTOP-ANNA"})
+        self.assertEqual(facts["04:7c:16:00:00:0c"]["names"], {"system": "MYPC", "LLMNR": "desktop-anna", "NetBIOS": "DESKTOP-ANNA"})
         self.assertEqual(mappings, ["192.168.1.1", [("kind", "control")]])
 
-    def test_without_the_ports(self):
-        facts, _ = self.identify(False)
+    def test_without_the_ports_of_some_or_of_all(self):
+        facts, _ = self.identify([])
         self.assertEqual({(what["ports"], what["silent"]) for what in facts.values()}, {(None, False)})
+        facts, _ = self.identify(["3c:84:6a:00:00:01"])
+        self.assertEqual([(what["ports"], what["silent"]) for what in facts.values()], [(None, False), ({}, False), (None, False), (None, False)])
+
+    def test_what_shows_that_it_is_an_android(self):
+        for host, services, system in (("Android_TQ4B7ZKM", {}, "Android"), ("Android-3", {}, "Android"), ("Androids", {}, ""),
+                                       ("", {"_nearbypresence._tcp": ("nearby", {})}, "Android")):
+            facts, _ = self.identify([], ask_mdns=lambda own, ips, said={"host": host, "services": services}: {"192.168.1.20": said})
+            with self.subTest(host):
+                found = facts["b8:27:eb:00:00:14"]
+                self.assertEqual((found["system"], found["names"].get("host")), (system, "Androids" if host == "Androids" else None))
+
+    def test_a_gadget_of_tuya(self):
+        for ports, make in (((6668,), "Tuya"), ((6668, 22), ""), ((80,), "")):
+            facts, _ = self.identify(["b8:27:eb:00:00:14"], check_port=lambda place, ports=ports: {port: "" for port in ports}[place[1]])
+            with self.subTest(ports):
+                self.assertEqual(facts["b8:27:eb:00:00:14"]["make"], make)
 
 
 class TestKinds(unittest.TestCase):
@@ -400,7 +430,12 @@ class TestKinds(unittest.TestCase):
             # A computer that shares a printer is no printer.
             ("Computer", "", False, {"services": ["_ipp._tcp", "_ssh._tcp"]}),
             ("Phone or tablet", "", True, {"ports": {"62078": ""}}),
+            ("Phone or tablet", "", True, {"names": {"DHCP": "Annas-iPhone"}}),
+            ("Phone or tablet", "", True, {"system": "Android 14"}),
+            ("TV or speaker", "", False, {"system": "Android 12", "services": ["_androidtvremote2._tcp"]}),
             ("Phone or tablet?", "", True, {}),
+            ("Computer", "Intel Corporate", True, {"system": "Windows"}),
+            ("Computer", "", False, {"names": {"LLMNR": "annas-laptop"}}),
             ("Access point?", "NETGEAR", False, {"outside": True}),
             ("Network drive", "Synology Incorporated", False, {"ports": {"445": "", "22": ""}}),
             ("Raspberry Pi", "Raspberry Pi Trading Ltd", False, {"ports": {"22": ""}}),
@@ -410,6 +445,7 @@ class TestKinds(unittest.TestCase):
             ("TV or speaker", "Google, Inc.", False, {"services": ["_googlecast._tcp"]}),
             ("TV or speaker", "", False, {"types": ["urn:schemas-upnp-org:device:MediaRenderer:1"]}),
             ("Smart home", "Espressif Inc.", False, {}),
+            ("Smart home", "", False, {"make": "Tuya", "ports": {"6668": ""}}),
             ("", "Cisco Systems, Inc", False, {"ports": {}}),
             ("", "", False, {}),
         ):

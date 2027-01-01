@@ -16,7 +16,7 @@ from planwatch.demo import (
     run_smoke_test,
 )
 from planwatch.devices import AWAY, LOG, NEW, TRUSTED, UNTRUSTED, Registry
-from planwatch.wifi import NOT_ALLOWED, TURNED_OFF, Look
+from planwatch.wifi import NOT_ALLOWED, TURNED_OFF, Look, get_band
 
 CAMERA, NEW_ONE = DEVICES[9][1], DEVICES[10][1]
 FOUND = {mac: [f"192.168.1.{number}"] for number, mac, *_ in DEVICES}
@@ -67,6 +67,20 @@ class FakeTray:
         self.shown = False
 
 
+class FakeListener:
+    """Devices that join only in a test."""
+
+    def __init__(self):
+        self.own, self.said = None, {}
+
+    def open(self, own):
+        self.own = own
+
+    def take(self):
+        said, self.said = self.said, {}
+        return said
+
+
 def can_open_window():
     """Returns whether a window can open: not on a Linux computer without a screen, as in some workflows."""
     try:
@@ -86,8 +100,8 @@ class TestApp(unittest.TestCase):
 
     def start(self, registry):
         """Opens the app, without a window that shows, and with a clock that stands still between the scans."""
-        self.worker, self.tray = FakeWorker(), FakeTray()
-        self.app = App(tk.Tk(), registry, self.worker, "look", identify_demo, "look_wifi", self.tray, quiet=True)
+        self.worker, self.tray, self.listener = FakeWorker(), FakeTray(), FakeListener()
+        self.app = App(tk.Tk(), registry, self.worker, "look", identify_demo, "look_wifi", self.tray, self.listener, quiet=True)
         self.registry = registry
         self.addCleanup(self.close, self.app)
 
@@ -219,16 +233,72 @@ class TestApp(unittest.TestCase):
             self.assertEqual(self.identify(), asked)
 
     def test_the_ports_are_checked_only_when_the_user_wants_it(self):
-        self.app.switches["ports"].turn()
-        self.worker.jobs.clear()
-        self.worker.results.append(("scan", (CONNECTION, FOUND), None))
-        self.app.tick()
-        self.assertEqual([arguments[2] for name, _, arguments in self.worker.jobs if name == "facts"], [False])
+        for checked in ([], list(FOUND)):
+            self.app.switches["ports"].turn()
+            self.app.asked.clear()
+            self.scan(FOUND, answer=False)
+            self.assertEqual([arguments[2] for _, _, arguments in self.worker.jobs], [checked])
+            self.identify()
         # The button is a wish to check them.
-        self.worker.jobs.clear()
+        self.app.switches["ports"].turn()
         self.app.choose([CAMERA])
         self.app.buttons["Check now"].invoke()
-        self.assertEqual(self.worker.jobs[-1][2], (CONNECTION, {CAMERA: ["192.168.1.52"]}, True))
+        self.assertEqual(self.worker.jobs[-1][2], (CONNECTION, {CAMERA: ["192.168.1.52"]}, [CAMERA]))
+
+    def test_devices_without_a_name_are_asked_for_it_now_and_then(self):
+        silent = "00:00:5e:00:53:44"
+        found = {**FOUND, silent: ["192.168.1.68"]}
+        for _ in range(TRIES):
+            self.scan(found)
+
+        def get_asked():
+            self.scan(found, answer=False)
+            asked = [arguments[1:] for _, _, arguments in self.worker.jobs]
+            self.identify()
+            return asked
+
+        self.assertEqual(get_asked(), [])
+        # Without a look at its ports: after a few minutes, and when it comes back.
+        question = [({silent: ["192.168.1.68"]}, [])]
+        self.app.next_names = 0
+        self.assertEqual([get_asked(), get_asked()], [question, []])
+        self.registry.online.discard(silent)
+        self.assertEqual([get_asked(), get_asked()], [question, []])
+        # Android says what it is, but that is no name. A device outside the range can't answer.
+        for facts, asked in (({"system": "Android"}, question), ({"outside": True}, []), ({"outside": False, "names": {"DHCP": "Phone"}}, [])):
+            self.registry.add_facts(silent, facts)
+            self.registry.online.discard(silent)
+            with self.subTest(facts):
+                self.assertEqual(get_asked(), asked)
+
+    def test_what_a_device_says_when_it_joins(self):
+        said = {"names": {"DHCP": "Annas-S24"}, "system": "Android 15"}
+        self.scan(FOUND)
+        self.assertEqual(self.listener.own, CONNECTION.ip)
+        # It joins before a scan finds it, and the warning has its name.
+        phone = "7e:52:c4:9d:08:37"
+        self.listener.said = {phone: said}
+        self.tick()
+        self.assertNotIn(phone, self.registry.devices)
+        self.scan({**FOUND, phone: ["192.168.1.64"]})
+        self.assertEqual(self.get_notice()[:4], ["New device on your network", "Annas-S24", "Make and model: Android 15", "Type: Phone or tablet"])
+        # One that is known gets it at once.
+        self.listener.said = {NEW_ONE: said}
+        self.tick()
+        self.assertEqual(self.registry.devices[NEW_ONE].facts["names"], {"DNS": "ESP_3B77E1", "DHCP": "Annas-S24"})
+        self.assertIn("Android 15", self.app.table.set(NEW_ONE, "model"))
+        # Devices that no scan finds are not kept without end.
+        self.listener.said = {f"02:00:00:00:{number // 256:02x}:{number % 256:02x}": said for number in range(300)}
+        self.tick()
+        self.assertEqual((len(self.app.heard), list(self.app.heard)[-1]), (100, "02:00:00:00:01:2b"))
+
+    def test_it_listens_only_on_your_own_network(self):
+        self.scan(FOUND)
+        for found in (None, {CONNECTION.mac: ["192.168.1.10"], "00:00:5e:00:53:01": ["192.168.1.1"], "00:00:5e:00:53:02": ["192.168.1.2"]}):
+            self.scan(found, answer=False)
+            self.assertEqual(self.listener.own, "")
+            self.scan(FOUND)
+            self.assertEqual(self.listener.own, CONNECTION.ip)
 
     ############################################################################
     # The warnings
@@ -529,6 +599,146 @@ class TestApp(unittest.TestCase):
         self.assertEqual(self.get_text(self.app.chosen_name), "No network chosen")
         self.assertEqual(self.get_text(self.app.wifi.message_text), "No Wi-Fi network is in reach.")
 
+    def show_graph(self, width=1300, height=400):
+        """Opens the graph of the Wi-Fi networks, as large as in a window that shows. Returns it."""
+        if not self.app.wifi.points:
+            self.open_wifi(NOTHING, look_wifi_demo(True))
+        self.app.wifi.view_buttons["graph"].invoke()
+        graph = self.app.wifi.graph
+        # It takes in events once it has a window of its own, which Tk makes when the window shows or something asks for it.
+        graph.winfo_id()
+        self.app.root.update_idletasks()
+        graph.event_generate("<Configure>", width=self.app.scale(width), height=self.app.scale(height))
+        return graph
+
+    def get_top(self, point):
+        """Returns the place of the top of an arch in the graph."""
+        curve = self.app.wifi.graph.curves[point.mac]
+        return tuple(map(round, curve[len(curve) // 2]))
+
+    def get_graph_texts(self, tag="all"):
+        """Returns the texts in the graph. One that has a rim is there several times."""
+        graph = self.app.wifi.graph
+        return [graph.itemcget(item, "text") for item in graph.find_withtag(tag) if graph.type(item) == "text"]
+
+    def test_the_buttons_for_the_table_and_the_graph(self):
+        tab = self.app.wifi
+        self.assertEqual(tab.view_tools.winfo_manager(), "")
+        self.show_graph()
+        for name, shown in (("wifi", tab.graph), ("all", self.app.table), ("history", self.app.history), ("wifi", tab.graph)):
+            self.app.choose_filter(name)
+            places = (self.app.table, self.app.history, tab.table, tab.graph)
+            with self.subTest(name):
+                self.assertEqual([place for place in places if place.winfo_manager()], [shown])
+                self.assertEqual([table for table, bar in self.app.bars.items() if bar.winfo_manager()], [shown] if shown in self.app.bars else [])
+                self.assertEqual(tab.view_tools.winfo_manager(), "pack" if name == "wifi" else "")
+        # What is chosen in one of them is chosen in the other too.
+        tab.table.selection_set(IMITATION)
+        tab.view_buttons["table"].invoke()
+        self.assertEqual((tab.table.winfo_manager(), tab.graph.winfo_manager(), tab.get_chosen().mac), ("grid", "", IMITATION))
+
+    def test_the_view_is_kept(self):
+        self.app.wifi.view_buttons["graph"].invoke()
+        registry = make_registry()
+        for value, view in ((self.registry.settings["view"], "graph"), ("table", "table"), ("other", "table"), (None, "table")):
+            registry.settings["view"] = value
+            self.start(registry)
+            with self.subTest(value):
+                self.assertEqual((self.app.wifi.view, self.app.wifi.get_card()[1]), (view, f"Choose one in the {view}"))
+
+    def test_the_arches_of_the_graph(self):
+        graph, points = self.show_graph(), self.app.wifi.points
+        self.assertEqual(set(graph.curves), set(points))
+        for text in ("2.4 GHz", "8 access points", "5 GHz", "4 access points", "Known", "Risky", "Others", "(hidden)", "100%", "13"):
+            self.assertIn(text, self.get_graph_texts())
+        self.assertNotIn("6 GHz", self.get_graph_texts())
+        # As high as the signal, and as wide as the channels.
+        by_signal = sorted(points.values(), key=lambda point: -point.signal)
+        self.assertEqual(sorted(by_signal, key=lambda point: self.get_top(point)[1]), by_signal)
+        for band in ("2.4 GHz", "5 GHz"):
+            units = [(graph.curves[point.mac][-1][0] - graph.curves[point.mac][0][0]) / (point.span[1] - point.span[0])
+                     for point in points.values() if get_band(point.frequency) == band]
+            self.assertAlmostEqual(min(units), max(units), places=6)
+        colors = app_module.THEMES[self.app.theme]
+        lines = {graph.marks[item]: graph.itemcget(item, "fill") for item in graph.marks if graph.type(item) == "line"}
+        self.assertEqual({points[mac].name for mac, color in lines.items() if color == colors["known"]}, {"Anna Home", "DIRECT-d0-HP M404 LaserJet"})
+        self.assertEqual({points[mac].name for mac, color in lines.items() if color == colors["bad"]}, {"Anna Home", "Corner Cafe", "grandpa"})
+
+    def test_a_click_in_the_graph(self):
+        graph = self.show_graph()
+        for point in self.app.wifi.points.values():
+            x, y = self.get_top(point)
+            graph.event_generate("<Button-1>", x=x, y=y)
+            with self.subTest(point.mac):
+                self.assertEqual(self.app.wifi.get_chosen(), point)
+                self.assertIn(point.mac, self.app.texts[0].get("1.0", "end"))
+        # Inside an arch too, but not beside them.
+        graph.event_generate("<Button-1>", x=self.get_top(ACCESS_POINTS[5][1])[0], y=round(graph.bottom) - 5)
+        self.assertEqual(self.app.wifi.get_chosen(), ACCESS_POINTS[5][1])
+        graph.event_generate("<Button-1>", x=graph.size[0] - 30, y=round(graph.top) + 5)
+        self.assertEqual((self.app.wifi.get_chosen(), self.get_text(self.app.chosen_state)), (None, "Choose one in the graph"))
+
+    def test_the_name_under_the_mouse(self):
+        graph = self.show_graph()
+        self.assertEqual(graph.find_withtag("tip"), ())
+        for number, text in ((2, "71%, channel 1, 20 MHz wide"), (5, "42%, channel 100, 160 MHz wide")):
+            point = ACCESS_POINTS[number][1]
+            x, y = self.get_top(point)
+            graph.event_generate("<Motion>", x=x, y=y)
+            self.assertEqual(self.get_graph_texts("tip")[:2], [point.name, text])
+            left, top, right, bottom = graph.bbox(graph.find_withtag("tip")[-1])
+            self.assertTrue(0 < left < right < graph.size[0] and 0 < top < bottom < graph.size[1])
+        # A look that ends meanwhile draws it again.
+        self.app.refresh()
+        self.assertEqual(len(self.get_graph_texts("tip")), 3)
+        graph.event_generate("<Leave>")
+        self.assertEqual(graph.find_withtag("tip"), ())
+
+    def test_the_search_in_the_graph(self):
+        graph = self.show_graph()
+        places = [graph.coords(item) for item in graph.find_all() if graph.type(item) == "text" and graph.itemcget(item, "text") == "124"]
+        self.app.query.set("cafe")
+        self.assertEqual({self.app.wifi.points[mac].name for mac in graph.curves}, {"Corner Cafe", "Corner Cafe staff"})
+        self.assertIn("0 access points", self.get_graph_texts())
+        # The channels stay where they are.
+        self.assertEqual([graph.coords(item) for item in graph.find_all() if graph.type(item) == "text" and graph.itemcget(item, "text") == "124"], places)
+
+    def test_the_sizes_and_bands_of_the_graph(self):
+        graph, points = self.show_graph(), self.app.wifi.points
+        wide = len(self.get_graph_texts())
+        for width, height, shown in ((700, 200, True), (250, 400, False), (1300, 100, False)):
+            self.show_graph(width, height)
+            with self.subTest(width=width, height=height):
+                self.assertEqual(bool(graph.curves), shown)
+                self.assertLess(len(self.get_graph_texts()), wide)
+        # Of 6 GHz it shows the part that all countries allow, and the rest when somebody is there.
+        low, high = (ACCESS_POINTS[0][1]._replace(mac=f"02:00:00:00:00:0{number}", frequency=frequency, span=(frequency - 10, frequency + 10))
+                     for number, frequency in enumerate((5975, 6855)))
+        for point, channel in ((low, "85"), (high, "181")):
+            points[point.mac] = point
+            self.show_graph()
+            self.assertIn("6 GHz", self.get_graph_texts())
+            self.assertEqual(max(filter(str.isdigit, self.get_graph_texts()), key=int), "229" if point == high else "173")
+            self.assertIn(channel, self.get_graph_texts())
+
+    def test_the_graph_in_the_other_theme(self):
+        graph = self.show_graph()
+        for _ in range(2):
+            self.app.switches["dark"].turn()
+            self.assertEqual(graph.cget("bg"), app_module.THEMES[self.app.theme]["card"])
+
+    def test_the_model_from_the_announcement_of_an_access_point(self):
+        self.scan(FOUND)
+        router = self.registry.devices[DEVICES[0][1]]
+        router.facts.update(make="", model="", names={})
+        self.assertEqual(self.registry.describe(router)["name"], "(no name)")
+        self.open_wifi(look_wifi_demo(True))
+        self.assertEqual(self.registry.describe(router)["name"], "TP-Link Archer AX55")
+        # What it says itself is better.
+        router.facts.update(make="Acme", model="R200")
+        self.app.refresh()
+        self.assertEqual(self.registry.describe(router)["model"], "Acme R200")
+
     def test_when_wifi_networks_can_not_show(self):
         for result, text, button in ((Look({}, {}, TURNED_OFF), "turned off", False), (ValueError("odd"), "can't be shown: odd", False),
                                      (Look({}, {}, NOT_ALLOWED), "may use the location", True)):
@@ -544,6 +754,10 @@ class TestApp(unittest.TestCase):
         with mock.patch("planwatch.wifi_tab.os.startfile", create=True) as opened:
             tab.open_settings()
         opened.assert_called_once_with("ms-settings:privacy-location")
+        # It is in the place of the graph as well.
+        for view, place in (("graph", tab.graph), ("table", tab.table)):
+            tab.view_buttons[view].invoke()
+            self.assertEqual(str(tab.message.place_info()["in"]), str(place))
         tab.look_now()
         self.assertEqual(self.open_wifi(look_wifi_demo(True)), [(True, "all")])
         self.assertEqual(tab.message.winfo_manager(), "")

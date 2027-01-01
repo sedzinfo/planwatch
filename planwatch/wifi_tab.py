@@ -1,4 +1,4 @@
-"""The tab of the Wi-Fi networks around this computer: their table, and what is known about the chosen one."""
+"""The tab of the Wi-Fi networks around this computer: their table or graph, and what is known about the chosen one."""
 
 import os
 import time
@@ -11,6 +11,7 @@ from planwatch.identify import is_private
 from planwatch.security import WARNING
 from planwatch.table import Table
 from planwatch.wifi import NOT_ALLOWED, Look, count_neighbors, describe_security, get_band, get_channel, get_wifi_notes
+from planwatch.wifi_graph import WifiGraph
 
 # The columns of the table: the heading, and the width and the least width at 100% size.
 WIFI_COLUMNS = {
@@ -27,10 +28,12 @@ WIFI_COLUMNS = {
 }
 # What this computer knows about a network, in the order in which it is sorted.
 STATES = ("connected", "yours", "saved", "")
+# How the networks can show, and the texts of the buttons for that.
+VIEWS = {"table": "Table", "graph": "Graph"}
 
 
 class WifiTab:
-    """The table of the networks, and a message in its place when there are none.
+    """The table and the graph of the networks, and a message in their place when there are none.
 
     It looks only while it shows, as often as the app looks for devices. While an adapter listens on the other channels
     its own network has to wait, and Windows shows each time that an app uses the location.
@@ -57,7 +60,15 @@ class WifiTab:
         self.table = Table(place, app, WIFI_COLUMNS, ("signal", True), selectmode="browse")
         self.table.bind("<<TreeviewSelect>>", lambda event: app.show_details())
         app.add_menu(self.table, (("Copy details", self.copy_chosen), ("Copy MAC address", self.copy_mac)))
-        self.message = app.paint(tk.Frame(self.table), bg="card")
+        self.graph = WifiGraph(place, app, self)
+        self.graph.grid(row=0, column=0, columnspan=2, sticky="nsew")
+        self.view = "graph" if app.registry.settings.get("view") == "graph" else "table"
+        self.view_tools = app.paint(tk.Frame(app.bar), bg="page")
+        self.view_buttons = {}
+        for name, text in VIEWS.items():
+            self.view_buttons[name] = ttk.Button(self.view_tools, text=text, command=lambda name=name: self.choose_view(name))
+            self.view_buttons[name].pack(side="left", padx=(0, app.scale(1)))
+        self.message = app.paint(tk.Frame(place), bg="card")
         self.message_text = app.add_label(self.message, "card", "muted", justify="center", wraplength=app.scale(520))
         self.message_text.pack()
         self.message_button = ttk.Button(self.message, text="Open the settings", style="Accent.TButton", command=self.open_settings)
@@ -130,6 +141,29 @@ class WifiTab:
         self.app.show_state()
 
     ############################################################################
+    # The table and the graph
+
+    def get_view(self):
+        """Returns what shows the networks, the table or the graph."""
+        return self.graph if self.view == "graph" else self.table
+
+    def show_views(self):
+        """Shows the buttons for the table and the graph, but only while the tab shows."""
+        for name, button in self.view_buttons.items():
+            button.configure(style="Chosen.TButton" if name == self.view else "Filter.TButton")
+        if self.app.filter == "wifi":
+            self.view_tools.pack(side="right", padx=(0, self.app.scale(12)), before=self.app.search)
+        else:
+            self.view_tools.pack_forget()
+
+    def choose_view(self, name):
+        """Shows the networks as a table or as a graph from now on. What is chosen stays chosen."""
+        self.view = self.app.registry.settings["view"] = name
+        self.app.save()
+        self.app.show_view()
+        self.app.refresh()
+
+    ############################################################################
     # What shows
 
     def get_maker(self, mac):
@@ -180,12 +214,18 @@ class WifiTab:
         return sorted(rows, key=get_key, reverse=backward)
 
     def refresh(self):
-        """Brings the table up to date, and the message in its place."""
+        """Brings the table and the graph up to date, and the message in their place."""
         # The addresses of one machine differ only at their ends, as its maker gives it a few in a row.
         devices = {device.mac[3:14]: device for device in self.app.registry.devices.values()}
         self.owners = {mac: devices[mac[3:14]] for mac in self.points if mac[3:14] in devices}
+        for mac, owner in self.owners.items():
+            # An announcement can tell the model of a device that answers no question.
+            if self.points[mac].model and not owner.facts.get("model"):
+                self.app.registry.add_facts(owner.mac, {"make": self.points[mac].make, "model": self.points[mac].model})
         self.table.fill([(point.mac, texts, UNTRUSTED if texts["security"].startswith("\u26a0") else "")
                          for point, texts in self.get_rows()])
+        if self.view == "graph":
+            self.graph.draw()
         if self.points:
             self.message.place_forget()
             return
@@ -195,7 +235,7 @@ class WifiTab:
             self.message_button.pack(pady=(self.app.scale(12), 0))
         else:
             self.message_button.pack_forget()
-        self.message.place(relx=0.5, rely=0.5, anchor="center")
+        self.message.place(in_=self.get_view(), relx=0.5, rely=0.5, anchor="center")
 
     def get_state(self):
         """Returns how the looks go, for the line under the title."""
@@ -233,7 +273,7 @@ class WifiTab:
         """Returns what the bottom of the window shows about the chosen one: name, state, facts and notes."""
         point = self.get_chosen()
         if not point:
-            return "No network chosen", "Choose one in the table", (), ()
+            return "No network chosen", f"Choose one in the {self.view}", (), ()
         texts = self.describe(point)
         state = ", ".join(filter(None, (texts["state"], describe_security(point.security), texts["signal"])))
         return texts["name"], state[0].upper() + state[1:], self.get_facts(point), self.get_notes(point)

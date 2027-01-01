@@ -34,6 +34,7 @@ PORTS = {
     5555: ("Android debugging", WARNING, "lets others on the network control an Android device: turn it off"),
     5900: ("VNC", HINT, "remote control of the screen, often without encryption"),
     6379: ("Redis", WARNING, "a database that often has no password"),
+    6668: ("Tuya", INFO, "how the app of a smart home device controls it"),
     7547: ("TR-069", HINT, "lets the internet provider manage the router"),
     8009: ("Google Cast", INFO, "plays what other devices send to it"),
     8080: WEB,

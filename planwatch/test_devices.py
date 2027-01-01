@@ -23,8 +23,8 @@ MINUTE = 60
 
 def make_facts(**values):
     """Returns what identify() finds out about a device that answers nothing but these values."""
-    return {"names": {}, "make": "", "model": "", "services": [], "types": [], "ports": None, "silent": False, "outside": False, "page": "",
-            **values}
+    return {"names": {}, "make": "", "model": "", "system": "", "services": [], "types": [], "ports": None, "silent": False,
+            "outside": False, "page": "", **values}
 
 
 class FakeMakers:
@@ -221,6 +221,28 @@ class TestRegistry(unittest.TestCase):
         device.add_facts(make_facts(ports={}), 12)
         self.assertEqual((device.facts["ports"], device.checked), ({}, 12))
 
+    def test_what_comes_in_another_way(self):
+        """What a device says when it joins, and the model in the announcement of an access point, are only a part of the facts."""
+        known = make_facts(names={"mDNS": "TV"}, make="Acme", model="X1", ports={"80": ""}, outside=True, page="Setup")
+        device = Device(TV, facts=dict(known), checked=5)
+        device.add_facts({"names": {"DHCP": "tv"}, "system": "Android 14"}, 9)
+        self.assertEqual(device.facts, {**known, "names": {"mDNS": "TV", "DHCP": "tv"}, "system": "Android 14"})
+        self.assertEqual(device.checked, 5)
+        # Of a device that nobody asked yet.
+        device = self.registry.devices[PHONE] = Device(PHONE)
+        self.registry.add_facts(PHONE, {"make": "Netgear", "model": "R7000"})
+        self.assertEqual((self.registry.describe(device)["name"], device.facts["ports"]), ("Netgear R7000", None))
+
+    def test_the_system_of_a_device(self):
+        device = self.registry.devices[PHONE] = Device(PHONE)
+        for said, system in (("Android", "Android"), ("Android 14", "Android 14"), ("Android", "Android 14"), ("", "Android 14"), ("Android 15", "Android 15")):
+            device.add_facts(make_facts(system=said), 9)
+            self.assertEqual(device.facts["system"], system)
+        # It shows until there is something better.
+        self.assertEqual([self.registry.describe(device)[name] for name in ("name", "model", "kind")], ["Android 15", "Android 15", "Phone or tablet"])
+        device.add_facts(make_facts(names={"DHCP": "Galaxy-S24"}, make="Samsung", model="SM-S921B"), 9)
+        self.assertEqual([self.registry.describe(device)[name] for name in ("name", "model")], ["Galaxy-S24", "Samsung SM-S921B"])
+
     def test_names(self):
         self.learn(TV)
         device = self.registry.devices[TV]
@@ -294,6 +316,12 @@ class TestRegistry(unittest.TestCase):
                 with self.subTest(key=key, value=value):
                     file.write_text(json.dumps({**data, key: value}), encoding="utf-8")
                     Registry(self.folder, FakeMakers()).see(HOME, {OWN: ["192.168.1.11"]}, self.now, self.now)
+
+    def test_what_an_older_version_took_for_a_name(self):
+        self.learn(PHONE)
+        self.registry.add_facts(PHONE, make_facts(names={"host": "Android_TQ4B7ZKM", "DNS": "Annas-S24"}))
+        self.registry.save()
+        self.assertEqual(Registry(self.folder, FakeMakers()).devices[PHONE].facts["names"], {"DNS": "Annas-S24"})
 
     def test_a_list_that_cannot_be_written_is_no_crash(self):
         self.folder.parent.joinpath("planwatch").write_text("a file, not a folder", encoding="utf-8")

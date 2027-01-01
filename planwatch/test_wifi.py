@@ -9,8 +9,8 @@ from unittest import mock
 from planwatch import wifi
 from planwatch.security import HINT, INFO, WARNING
 from planwatch.wifi import (
-    AccessPoint, Adapter, Announcement, Available, Look, WifiProblem, count_neighbors, describe_security, get_band, get_channel,
-    get_wifi_notes, look, read_announcement, read_points, read_states, split_line,
+    AccessPoint, Adapter, Announcement, Available, Look, WifiProblem, count_neighbors, describe_security, find_span, get_band,
+    get_channel, get_wifi_notes, look, read_announcement, read_points, read_span, read_states, split_line,
 )
 
 ROUTER = AccessPoint("3c:84:6a:5e:10:02", "Anna Home", 96, 2437, ("WPA2", "WPA3"))
@@ -39,6 +39,26 @@ def make_wps(**values):
     numbers = {"make": 0x1021, "model": 0x1023, "state": 0x1044}
     return make_element(221, b"\0\x50\xf2\4" + b"".join(
         struct.pack(">2H", numbers[name], len(value)) + value for name, value in values.items()))
+
+
+def make_wifi_4(second):
+    """Returns the element with the second channel of 20 MHz: 0 none, 1 above and 3 below."""
+    return make_element(61, bytes([1, second]) + bytes(20))
+
+
+def make_wifi_5(code, first, second=0):
+    """Returns the element with a code for the width and the channels in the middle of its two parts."""
+    return make_element(192, bytes([code, first, second, 0, 0]))
+
+
+def make_wifi_6(code, first, second=0, more=False):
+    """Returns the element for 6 GHz, with or without the parts that can come before."""
+    flags = 0x20000 | (0xc000 if more else 0)
+    return make_element(255, b"\x24" + flags.to_bytes(3, "little") + bytes(3) + bytes(4 if more else 0) + bytes([1, code, first, second, 0]))
+
+
+def make_wifi_7(code, first, second):
+    return make_element(255, b"\x6a\1" + bytes(4) + bytes([code, first, second]))
 
 
 def make_ssid(name):
@@ -101,12 +121,34 @@ class TestAnnouncements(unittest.TestCase):
         self.assertTrue(found["wps"])
         self.assertEqual((found["make"], found["model"]), ("Acme", "Mo dem\ufffd"))
 
+    def test_which_channels_it_uses(self):
+        for name, frequency, elements, span in (
+            ("20 MHz", 2437, make_wifi_4(0), (2427, 2447)),
+            ("a second channel above", 2437, make_wifi_4(1), (2427, 2467)),
+            ("a second channel below", 2462, make_wifi_4(3), (2432, 2472)),
+            ("40 MHz in Wi-Fi 5", 5180, make_wifi_4(1) + make_wifi_5(0, 0), (5170, 5210)),
+            ("80 MHz", 5200, make_wifi_4(3) + make_wifi_5(1, 42), (5170, 5250)),
+            ("160 MHz", 5200, make_wifi_4(3) + make_wifi_5(1, 42, 50), (5170, 5330)),
+            ("twice 80 MHz", 5200, make_wifi_4(3) + make_wifi_5(1, 42, 155), (5170, 5250)),
+            ("160 MHz, said the old way", 5200, make_wifi_5(2, 50), (5170, 5330)),
+            ("20 MHz at 6 GHz", 5955, make_wifi_6(0, 1), (5945, 5965)),
+            ("80 MHz at 6 GHz", 6135, make_wifi_6(2, 39), (6105, 6185)),
+            ("160 MHz at 6 GHz", 6135, make_wifi_6(3, 39, 47, more=True), (6105, 6265)),
+            ("320 MHz", 6135, make_wifi_6(3, 39, 47) + make_wifi_7(4, 47, 31), (5945, 6265)),
+            # Made up: not around its own channel, and wider than there is.
+            ("elsewhere", 5200, make_wifi_5(1, 155), (5190, 5210)),
+            ("too wide", 6135, make_wifi_7(7, 39, 39), (6125, 6145)),
+        ):
+            with self.subTest(name):
+                self.assertEqual(read_span(elements, frequency), span)
+
     def test_a_cut_or_wrong_announcement_does_no_harm(self):
-        whole = make_rsn([4, 2], [2, 8]) + make_wpa([2], [2]) + make_wps(make=b"Acme", model=b"X") + make_element(11, b"\1\0\1\0\0")
-        for size in range(len(whole)):
-            read_announcement(whole[:size], True)
-        for place in range(len(whole)):
-            read_announcement(whole[:place] + b"\xff" + whole[place + 1:], True)
+        whole = make_rsn([4, 2], [2, 8]) + make_wpa([2], [2]) + make_wps(make=b"Acme", model=b"X") + make_element(11, b"\1\0\1\0\0") \
+            + make_wifi_4(1) + make_wifi_5(1, 42, 50) + make_wifi_6(3, 39, 47, more=True) + make_wifi_7(4, 47, 31)
+        for wrong in (*(whole[:size] for size in range(len(whole))), *(whole[:place] + b"\xff" + whole[place + 1:] for place in range(len(whole)))):
+            read_announcement(wrong, True)
+            low, high = read_span(wrong, 5200)
+            self.assertTrue(low <= 5190 and 5210 <= high and high - low <= 320, (low, high))
 
     def test_bands_and_channels(self):
         for frequency, band, channel in ((2412, "2.4 GHz", 1), (2472, "2.4 GHz", 13), (2484, "2.4 GHz", 14), (5180, "5 GHz", 36),
@@ -126,7 +168,7 @@ class TestWindows(unittest.TestCase):
         points = read_points(make_points(
             ("Σπίτι".encode("utf-8"), 1, 2437000, 90, 10, 0x431, safe),
             (b"Anna Home", 2, 5955000, 70, 10, 0x431, safe),
-            (b"Anna Home", 3, 5180000, 60, 8, 0x421, b""),
+            (b"Anna Home", 3, 5180000, 60, 8, 0x421, make_wifi_5(1, 42)),
             (b"", 4, 2412000, 50, 7, 0x431, safe),
             (b"\0\0\0\0", 5, 2412000, 50, 99, 0x431, safe),
         ), {("Anna Home", True): "saved", ("", True): "saved"})
@@ -139,6 +181,7 @@ class TestWindows(unittest.TestCase):
             ("05", "", 2412, 50, -75, "", ""),
         ])
         self.assertEqual([point.security for point in points[:3]], [("WPA3",), ("WPA3",), ()])
+        self.assertEqual([point.span for point in points[:3]], [(2427, 2447), (5945, 5965), (5170, 5250)])
 
     def test_what_this_computer_knows(self):
         states = read_states(make_states((b"Home", 1, 0), (b"Home", 1, 2), (b"Work", 1, 3), (b"Work", 1, 2), (b"Cafe", 0, 0)))
@@ -230,14 +273,20 @@ ADAPTERS = "\n".join((
 class TestLinux(unittest.TestCase):
     """The answers of nmcli, NetworkManager 1.52."""
 
-    def look(self, state="connected", networks="", fresh=True, chosen="all", adapters=ADAPTERS):
-        """Looks with two adapters, of which the second has this state. Returns what it found, and the commands."""
+    def look(self, state="connected", networks="", fresh=True, chosen="all", adapters=ADAPTERS, old=False):
+        """Looks with two adapters, of which the second has this state. Returns what it found, and the commands.
+
+        An old NetworkManager does not know the width of the channels.
+        """
         answers = {"device wifi": networks, "device show": adapters, "DEVICE,STATE": f"wlan0:unavailable\nwlp2s0:{state}\neth0:connected\n",
                    "connection": "Anna Home:802-11-wireless\nWired connection 1:802-3-ethernet\n"}
         asked = []
 
         def run(command, **_):
             asked.append(command)
+            if old and "BANDWIDTH" in " ".join(command):
+                raise subprocess.CalledProcessError(2, command, stderr="Error: 'device wifi': invalid field 'BANDWIDTH'; allowed fields: "
+                                                                       "NAME,SSID,BSSID,MODE,CHAN,FREQ,RATE,SIGNAL,BARS,SECURITY.\n")
             return mock.Mock(stdout=next(answer for words, answer in answers.items() if words in " ".join(command)))
 
         with mock.patch.object(wifi.shutil, "which", return_value="nmcli"), mock.patch.object(wifi.subprocess, "run", run), \
@@ -246,11 +295,11 @@ class TestLinux(unittest.TestCase):
 
     def test_networks(self):
         found, asked = self.look(networks="\n".join((
-            r" :3C\:84\:6A\:5E\:10\:02:Anna Home:2437 MHz:96:WPA2 WPA3:(none):pair_ccmp group_ccmp psk sae",
-            r"*:3C\:84\:6A\:5E\:10\:03:Anna Home:5180 MHz:86:WPA2 WPA3:(none):pair_ccmp group_ccmp psk sae",
-            r" :28\:C8\:7A\:02\:BE\:44:a\:b\\:2452 MHz:49:WPA1 WPA2:pair_tkip group_tkip psk:pair_ccmp group_tkip psk",
-            r" :78\:8A\:20\:C3\:5F\:90::2412 MHz:58::(none):(none)",
-            r" :00\:1B\:2A\:90\:4E\:62:eduroam:5240 MHz:38:WPA2 802.1X:(none):pair_ccmp group_ccmp 802.1X",
+            r" :3C\:84\:6A\:5E\:10\:02:Anna Home:2437 MHz:96:WPA2 WPA3:(none):pair_ccmp group_ccmp psk sae:20 MHz",
+            r"*:3C\:84\:6A\:5E\:10\:03:Anna Home:5180 MHz:86:WPA2 WPA3:(none):pair_ccmp group_ccmp psk sae:80 MHz",
+            r" :28\:C8\:7A\:02\:BE\:44:a\:b\\:2452 MHz:49:WPA1 WPA2:pair_tkip group_tkip psk:pair_ccmp group_tkip psk:40 MHz",
+            r" :78\:8A\:20\:C3\:5F\:90::2412 MHz:58::(none):(none):0 MHz",
+            r" :00\:1B\:2A\:90\:4E\:62:eduroam:5240 MHz:38:WPA2 802.1X:(none):pair_ccmp group_ccmp 802.1X:160 MHz",
         )) + "\n")
         self.assertEqual([(point.mac[-2:], point.name, point.frequency, point.signal, point.security, point.tkip, point.state)
                           for point in found.points.values()], [
@@ -260,8 +309,27 @@ class TestLinux(unittest.TestCase):
             ("90", "", 2412, 58, (), False, ""),
             ("62", "eduroam", 5240, 38, ("WPA2", "802.1X"), False, ""),
         ])
+        self.assertEqual([point.span for point in found.points.values()],
+                         [(2427, 2447), (5170, 5250), (2422, 2462), (2402, 2422), (5170, 5330)])
         self.assertEqual(asked[-1][-2:], ["--rescan", "yes"])
         self.assertEqual(self.look(fresh=False)[1][-1][-2:], ["--rescan", "no"])
+
+    def test_an_old_networkmanager_does_not_tell_the_width(self):
+        line = r" :3C\:84\:6A\:5E\:10\:03:Anna Home:5180 MHz:86:WPA2:(none):pair_ccmp group_ccmp psk"
+        found, asked = self.look(networks=line + "\n", old=True)
+        self.assertEqual([(point.signal, point.span) for point in found.points.values()], [(86, (5170, 5190))])
+        self.assertEqual(["BANDWIDTH" in command[3] for command in asked[-2:]], [True, False])
+        # Any other problem is one to show.
+        with mock.patch.object(wifi, "run_nmcli", side_effect=WifiProblem("is not running")) as run, self.assertRaises(WifiProblem):
+            wifi.list_networks()
+        self.assertEqual(run.call_count, 1)
+
+    def test_the_places_of_wide_channels(self):
+        for frequency, width, span in ((2412, 40, (2402, 2442)), (2472, 40, (2442, 2482)), (5180, 20, (5170, 5190)), (5240, 40, (5210, 5250)),
+                                       (5640, 160, (5490, 5650)), (5720, 80, (5650, 5730)), (5745, 80, (5735, 5815)), (5825, 20, (5815, 5835)),
+                                       (5885, 40, (5855, 5895)), (5955, 20, (5945, 5965)), (6135, 160, (6105, 6265))):
+            with self.subTest(frequency=frequency, width=width):
+                self.assertEqual(find_span(frequency, width), span)
 
     def test_adapters(self):
         found, asked = self.look()

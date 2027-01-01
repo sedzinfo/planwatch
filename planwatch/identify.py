@@ -1,10 +1,10 @@
 """Finds out what the devices on the network are: names, make and model, services and open ports.
 
 It asks the devices in the ways that home devices answer: mDNS (Apple, Linux, printers, Google Cast), UPnP
-(routers, TVs, media players), NetBIOS (Windows, network drives), the DNS server of the router, and connections to
-a few dozen ports. What they answer can be made up, as anything on the network can answer. So nothing here
-trusts it: texts are cleaned and cut, pages are read only from the device that answered, only their start, and
-for a short time.
+(routers, TVs, media players), LLMNR (Windows, Linux), NetBIOS (Windows, network drives), the DNS server of the
+router, and connections to a few dozen ports. What they answer can be made up, as anything on the network can
+answer. So nothing here trusts it: texts are cleaned and cut, pages are read only from the device that answered,
+only their start, and for a short time.
 
 Nothing leaves the local network, except the download of the makers of network cards from the IEEE.
 """
@@ -58,6 +58,7 @@ SERVICES = {
     "_home-assistant._tcp": "Home Assistant",
     "_mqtt._tcp": "MQTT",
     "_companion-link._tcp": "Apple device",
+    "_nearbypresence._tcp": "Android device",
     "_device-info._tcp": "device information",
     "_workstation._tcp": "computer",
     "_smb._tcp": "file sharing",
@@ -82,6 +83,10 @@ FALSE_MODELS = ("xserve", "rackmac", "macsamba", "timecapsule")
 
 A, PTR, TXT, SRV = 1, 12, 16, 33
 MDNS = ("224.0.0.251", 5353)
+LLMNR = ("224.0.0.252", 5355)
+# The number, the flags and the class of a question in each of the three ways that share the format of DNS. That of
+# mDNS asks for an answer that comes straight to this computer.
+QUESTIONS = {"mDNS": (0, 0, 0x8001), "LLMNR": (1, 0, 1), "DNS": (1, 0x100, 1)}
 SSDP = ("239.255.255.250", 1900)
 SEARCH = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\n'
           "ST: {}\r\n\r\n")
@@ -219,11 +224,11 @@ def ask_all(own, questions, seconds, rounds=2):
 ################################################################################
 # mDNS: the names and the services that devices announce themselves
 
-def build_dns_query(name, kind, server=False):
-    """Returns a question of mDNS, whose answer comes straight to this computer, or one for a DNS server."""
+def build_dns_query(name, kind, way="mDNS"):
+    """Returns a question for what a name has of a kind, in one of the ways of QUESTIONS."""
+    number, flags, klass = QUESTIONS[way]
     labels = b"".join(bytes([len(label)]) + label for label in name.encode().split(b"."))
-    head = struct.pack(">6H", 1, 0x100, 1, 0, 0, 0) if server else struct.pack(">6H", 0, 0, 1, 0, 0, 0)
-    return head + labels + b"\0" + struct.pack(">2H", kind, 1 if server else 0x8001)
+    return struct.pack(">6H", number, flags, 1, 0, 0, 0) + labels + b"\0" + struct.pack(">2H", kind, klass)
 
 
 def get_reverse_names(ips):
@@ -331,8 +336,12 @@ def ask_mdns(own, ips):
 
 
 def is_name(text):
-    """Returns whether a text can be a name: not one with a long number that a program made up, such as a UUID."""
-    return bool(text) and not re.search(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{24}", text, re.I)
+    """Returns whether a text can be a name: not one with a long number that a program made up, such as a UUID.
+
+    Nor one that says nothing, or that Android makes up anew each time, such as Android_TQ4B7ZKM.
+    """
+    return bool(text) and not re.search(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[0-9a-f]{24}", text, re.I) \
+        and not re.match(r"(localhost|Android(_[0-9A-Z]{8}|-\d+)?)$", text)
 
 
 def read_mdns(said):
@@ -472,7 +481,19 @@ def read_mappings(ip, controls):
 
 
 ################################################################################
-# NetBIOS and DNS: the names of Windows computers, and those that the router knows
+# LLMNR, NetBIOS and DNS: the names of computers, and those that the router knows
+
+def ask_llmnr(own, ips):
+    """Returns the names of the computers that speak LLMNR, as Windows and many Linux systems do, by IP address."""
+    reverse = get_reverse_names(ips)
+    names = {}
+    for packet, source in ask_all(own, [(build_dns_query(name, PTR, "LLMNR"), LLMNR) for name in reverse], seconds=3):
+        for name, kind, value in read_dns_records(packet):
+            # A computer answers only for itself.
+            if kind == PTR and reverse.get(name.lower()) == source:
+                names[source] = clean_text(value)
+    return names
+
 
 def read_netbios(packet):
     """Returns the name of a computer in an answer of NetBIOS, or an empty text."""
@@ -505,7 +526,7 @@ def ask_dns(own, servers, ips):
     network is none of its business.
     """
     reverse = get_reverse_names(ips)
-    questions = [(build_dns_query(name, PTR, server=True), (server, 53)) for server in servers for name in reverse]
+    questions = [(build_dns_query(name, PTR, "DNS"), (server, 53)) for server in servers for name in reverse]
     names = {}
     for packet, source in ask_all(own, questions, seconds=2):
         for name, kind, value in read_dns_records(packet) if source in servers else ():
@@ -582,11 +603,12 @@ def read_web_page(place):
 ################################################################################
 # All of it
 
-def identify(connection, devices, ports):
-    """Finds out what devices are. devices has their IP addresses by MAC address.
+def identify(connection, devices, checked):
+    """Finds out what devices are, from their IP addresses by MAC address.
 
-    Returns what it found by MAC address, and the ports that the router opens to the internet, or None when
-    the router does not say. Without ports it connects to no port, except for the UPnP pages.
+    checked has the MAC addresses of those whose ports it checks. It connects to no port of the others, except for the
+    UPnP pages. Returns what it found by MAC address, and the ports that the router opens to the internet, or None when
+    the router does not say.
     """
     # What is sent to an address outside the range goes to the router, so nothing can be asked there.
     ips = [ip for addresses in devices.values() for ip in addresses if ipaddress.ip_address(ip) in connection.network]
@@ -594,8 +616,9 @@ def identify(connection, devices, ports):
     found = run_together(lambda job: job[1](), [
         ("mdns", lambda: ask_mdns(own, ips)),
         ("pages", lambda: ask_ssdp(own)),
+        ("llmnr", lambda: ask_llmnr(own, ips)),
         ("netbios", lambda: ask_netbios(own, ips)),
-        ("ports", lambda: check_ports(ips) if ports else {}),
+        ("ports", lambda: check_ports([ip for mac in checked for ip in devices[mac] if ip in ips])),
     ], seconds=45)
     found = {name: result for (name, _), result in found.items()}
     places = [place for place in found.get("pages", ()) if place[0] in ips or place[0] == connection.gateway]
@@ -613,9 +636,11 @@ def identify(connection, devices, ports):
     result = {}
     for mac, addresses in devices.items():
         outside = not set(addresses) & set(ips)
-        facts = {"names": {}, "make": "", "model": "", "services": [], "types": [], "ports": None, "page": "", "outside": outside,
+        ports = mac in checked and not outside
+        facts = {"names": {}, "make": "", "model": "", "system": "", "services": [], "types": [], "ports": None, "page": "",
+                 "outside": outside,
                  # Whether no port answers, not even to say that it is closed.
-                 "silent": bool(ports) and not outside and not any(ip in addresses for ip, _ in answers)}
+                 "silent": ports and not any(ip in addresses for ip, _ in answers)}
         if mac in connection.cards:
             facts["names"]["system"] = clean_text(socket.gethostname())
         for ip in addresses:
@@ -623,20 +648,25 @@ def identify(connection, devices, ports):
             name, model, services = read_mdns(said)
             shown = [page for (place, _), page in sorted(pages.items()) if place == ip]
             upnp_name, make, upnp_model, types = merge_descriptions(shown)
-            names = {"mDNS": name, "UPnP": upnp_name, "host": said["host"],
+            names = {"mDNS": name, "UPnP": upnp_name, "host": said["host"], "LLMNR": found.get("llmnr", {}).get(ip, ""),
                      "NetBIOS": found.get("netbios", {}).get(ip, ""), "DNS": found.get("dns", {}).get(ip, "")}
             for source, text in names.items():
                 if is_name(text):
                     facts["names"].setdefault(source, text)
             facts["make"] = facts["make"] or make
             facts["model"] = facts["model"] or upnp_model or model
+            if "_nearbypresence._tcp" in services or re.match(r"Android(_|-\d|$)", said["host"]):
+                facts["system"] = "Android"
             facts["services"] = sorted({*facts["services"], *services})
             facts["types"] = sorted({*facts["types"], *types})
-            if ports and not outside:
+            if ports:
                 facts["ports"] = {**(facts["ports"] or {}), **{
                     str(port): greeting for (place, port), greeting in sorted(open_ports.items()) if place == ip}}
             facts["page"] = facts["page"] or next(
                 (title for (place, _), title in sorted(titles.items()) if place == ip and title), "")
+        if list(facts["ports"] or ()) == ["6668"]:
+            # The gadgets that the app Smart Life controls, of many makers, say nothing but have this port.
+            facts["make"] = facts["make"] or "Tuya"
         result[mac] = facts
 
     controls = [control for (place, _), page in pages.items() if place == connection.gateway for control in page["controls"]]
@@ -649,24 +679,26 @@ def guess_kind(facts, maker, private):
     ports = set(facts.get("ports") or ())
     names = facts.get("names", {})
     model = facts.get("model", "")
+    system = facts.get("system", "")
     words = " ".join([facts.get("make", ""), model, facts.get("page", ""), maker, *names.values()]).lower()
-    computer = {"_workstation._tcp", "_ssh._tcp", "_sftp-ssh._tcp"} & services or "22" in ports
+    computer = {"_workstation._tcp", "_ssh._tcp", "_sftp-ssh._tcp"} & services or "22" in ports or "LLMNR" in names
     renderer = any("MediaRenderer" in kind for kind in facts.get("types", ()))
     rules = (
         ("Camera", "554" in ports or "_axis-video._tcp" in services
          or re.search(r"\b(ip ?cam\w*|camera|hikvision|dahua|reolink|dvr|nvr|netcam|dcs-\d\w*|ds-2\w+)\b", words)),
         ("Printer", not computer and ({"_ipp._tcp", "_ipps._tcp", "_printer._tcp", "_pdl-datastream._tcp"} & services
                                       or {"9100", "515"} & ports)),
-        ("Phone or tablet", "62078" in ports or re.match(r"i(Phone|Pad)", model)),
+        ("Phone or tablet", "62078" in ports or re.search(r"\bi(phone|pad)\b", words)),
         ("Network drive", re.search(r"synology|qnap|western digital|diskstation|\bnas\b", words)),
         ("Raspberry Pi", "raspberry pi" in words),
         ("Computer", re.match(r"(Mac|iMac)", model) or "NetBIOS" in names or "_workstation._tcp" in services
-         or "3389" in ports or "445" in ports),
+         or "3389" in ports or "445" in ports or system == "Windows"),
         ("Game console", re.search(r"nintendo|sony interactive|playstation|xbox", words)),
         ("TV or speaker", renderer or {"_googlecast._tcp", "_airplay._tcp", "_raop._tcp", "_sonos._tcp",
                                        "_androidtvremote2._tcp", "_amzn-wplay._tcp"} & services),
         ("Smart home", {"_hap._tcp", "_matter._tcp", "_hue._tcp", "_shelly._tcp", "_esphomelib._tcp"} & services
          or re.search(r"espressif|tuya|shelly|sonoff|signify|philips lighting", words)),
+        ("Phone or tablet", system.startswith("Android")),
         ("Computer", computer),
         ("Access point?", facts.get("outside")),
         ("Phone or tablet?", private),

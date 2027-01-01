@@ -19,6 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 from planwatch import network, wifi
 from planwatch.autostart import read_autostart, refresh_autostart, write_autostart
 from planwatch.devices import NEW, TRUST, TRUSTED, UNTRUSTED, Registry, is_log, quote_cell
+from planwatch.dhcp import Listener
 from planwatch.helpers import (
     WINDOWS, create_round_rect, enable_dpi_awareness, format_moment, get_folder, get_system_theme, get_work_area,
     pick_font_family, set_text_scaling, set_title_bar, take_lock,
@@ -42,6 +43,9 @@ INTERVALS = (
 # nor a model, but no more than so many times: one that just joined can need a minute.
 ASK_AGAIN = 6 * 3600
 TRIES = 3
+# Those that still have none are asked again after so many seconds, without a look at their ports, and when they come
+# back: a phone answers only while somebody uses it.
+ASK_NAMES = 300
 
 # The columns of the table: the heading, and the width and the least width at 100% size.
 COLUMNS = {
@@ -60,17 +64,17 @@ FILTERS = (("all", "All"), (NEW, "New"), (UNTRUSTED, "Not trusted"), (TRUSTED, "
 # The tabs beside these: they show something else than the devices.
 TABS = (("history", "History"), ("wifi", "Wi-Fi"))
 
-# The colors of pgpuzzles, with those that only a table needs.
+# The colors of pgpuzzles, with those that only the tables and the graph need.
 THEMES = {
     "dark": {
         "page": "#1b1e28", "card": "#252a36", "line": "#323848", "button": "#343a49", "press": "#434a5e",
         "track": "#3a4052", "knob": "#1b1e28", "text": "#eceef4", "muted": "#9aa1b5", "accent": "#f5c542",
-        "on_accent": "#1b1e28", "choice": "#3a4260", "good": "#63d297", "bad": "#ff8a80",
+        "on_accent": "#1b1e28", "choice": "#3a4260", "good": "#63d297", "bad": "#ff8a80", "known": "#5b9dff",
     },
     "light": {
         "page": "#dfe3ec", "card": "#f7f8fb", "line": "#cfd5e1", "button": "#d5dae6", "press": "#c3cada",
         "track": "#b9c0cf", "knob": "#ffffff", "text": "#1c2030", "muted": "#565e73", "accent": "#c2410c",
-        "on_accent": "#ffffff", "choice": "#cdd8f3", "good": "#2b7a3e", "bad": "#c0262d",
+        "on_accent": "#ffffff", "choice": "#cdd8f3", "good": "#2b7a3e", "bad": "#c0262d", "known": "#2563eb",
     },
 }
 FONTS = {
@@ -182,12 +186,12 @@ class App:
     """The window, and what happens by itself: the scans, the warnings and the icon beside the clock.
 
     look returns the network and the devices on it, identify what they are, and look_wifi the access points around:
-    the functions of network.py, identify.py and wifi.py, or made-up ones. every is the interval of the demo, in
-    place of the one in the settings. With quiet no window shows, for the tests.
+    the functions of network.py, identify.py and wifi.py, or made-up ones. listener is the one of dhcp.py. every is the
+    interval of the demo, in place of the one in the settings. With quiet no window shows, for the tests.
     """
 
-    def __init__(self, root, registry, worker, look, identify, look_wifi, tray=None, every=None, quiet=False):
-        self.root, self.registry, self.worker, self.tray = root, registry, worker, tray
+    def __init__(self, root, registry, worker, look, identify, look_wifi, tray=None, listener=None, every=None, quiet=False):
+        self.root, self.registry, self.worker, self.tray, self.listener = root, registry, worker, tray, listener
         self.look, self.identify, self.look_wifi, self.quiet = look, identify, look_wifi, quiet
         chosen = registry.settings.get("every")
         self.every = every or (chosen if chosen in dict(INTERVALS) else INTERVALS[0][0])
@@ -203,6 +207,8 @@ class App:
         self.last_scan = ""
         # By MAC address: how many times a device was asked what it is, when, and at which IP addresses.
         self.asked = {}
+        # When those without a name are asked again, and what devices said that no scan found yet, by MAC address.
+        self.next_names, self.heard = 0, {}
         # The new devices whose warning waits until it is known what they are, and those in the warning that shows.
         self.waiting, self.warned = [], []
         self.notice = self.router_notice = None
@@ -353,7 +359,7 @@ class App:
     def build_filters(self):
         """Makes the buttons that choose which devices show or another tab, and the search."""
         s = self.scale
-        bar = self.paint(tk.Frame(self.root, padx=s(18), pady=s(8)), bg="page")
+        bar = self.bar = self.paint(tk.Frame(self.root, padx=s(18), pady=s(8)), bg="page")
         bar.grid(row=2, column=0, sticky="ew")
         self.filter_buttons = {}
         for name, text in (*FILTERS, *TABS):
@@ -387,9 +393,7 @@ class App:
             table.grid(row=0, column=0, sticky="nsew")
             bar.grid(row=0, column=1, sticky="ns")
             self.bars[table] = bar
-            if table is not self.table:
-                table.grid_remove()
-                bar.grid_remove()
+        self.show_view()
         self.table.bind("<<TreeviewSelect>>", lambda event: self.show_details())
         self.history.bind("<<TreeviewSelect>>", self.choose_from_history)
         self.table.bind("<Control-a>", lambda event: self.table.selection_set(self.table.get_children()))
@@ -561,6 +565,8 @@ class App:
         if self.show_file and self.show_file.exists():
             self.show_file.unlink(missing_ok=True)
             self.show()
+        if self.listener:
+            self.take_names(self.listener.take())
         now = time.monotonic()
         if not self.scanning and now >= self.next_scan:
             self.scanning = True
@@ -606,6 +612,9 @@ class App:
             self.problem = f"The last look failed: {error}" if error else ""
             if not error:
                 self.take_scan(result)
+            if self.listener:
+                # Not on the network of somebody else.
+                self.listener.open(self.connection.ip if self.connection and self.home else "")
         elif name == "facts":
             if not error:
                 facts, self.registry.mappings = result
@@ -628,37 +637,52 @@ class App:
             return
         self.connection, self.found = result
         self.last_scan = time.strftime("%H:%M:%S")
+        back = set(self.found) - self.registry.online
         sighting = self.registry.see(self.connection, self.found)
         self.home = sighting.home
         if not self.home:
             return
         if sighting.router:
             self.warn_router(*sighting.router)
+        self.take_names()
         now = time.monotonic()
-        todo = {}
+        if now >= self.next_names:
+            self.next_names = now + ASK_NAMES
+            back = set(self.found)
+        # Who is asked what it is, and whose ports are checked too.
+        todo, checked = {}, []
         for mac, ips in self.found.items():
             tries, when, where = self.asked.get(mac, (0, 0, set()))
             device = self.registry.devices[mac]
-            unknown = not device.get_name() and not self.registry.get_model(device)
+            unknown = not device.get_name() and not device.facts.get("model")
             # An address that it had before is not new: a computer with two network cards on the same network
             # answers for both of its addresses now with the one, now with the other.
             moved = not where.issuperset(ips)
             if moved or now - when > ASK_AGAIN or (unknown and tries < TRIES):
                 self.asked[mac] = (1 if moved else tries + 1, now, where | set(ips))
                 todo[mac] = ips
+                checked.append(mac)
+            elif unknown and mac in back and not device.facts.get("outside"):
+                todo[mac] = ips
         self.waiting += [mac for mac in sighting.warn if mac not in self.waiting]
         if todo:
-            self.ask(todo)
+            ports = self.registry.settings.get("ports", True) is not False
+            self.worker.add("facts", self.identify, self.connection, todo, checked if ports else [])
         else:
             self.warn(self.waiting)
             self.waiting = []
         if sighting.warn:
             self.save()
 
-    def ask(self, devices):
-        """Starts to find out what devices are, from their IP addresses by MAC address."""
-        ports = self.registry.settings.get("ports", True) is not False
-        self.worker.add("facts", self.identify, self.connection, devices, ports)
+    def take_names(self, heard=()):
+        """Takes in what devices said when they joined. One that no scan found yet gets it at the next one."""
+        self.heard.update(heard)
+        for mac in [mac for mac in self.heard if mac in self.registry.devices]:
+            self.registry.add_facts(mac, self.heard.pop(mac))
+            self.next_refresh = 0
+        # Of those that no scan ever finds, only the last ones are kept.
+        for mac in list(self.heard)[:-100]:
+            del self.heard[mac]
 
     ############################################################################
     # The warnings
@@ -965,18 +989,22 @@ class App:
         """Shows only some of the devices, or another tab."""
         self.save_label()
         self.filter = name
-        shown = {"history": self.history, "wifi": self.wifi.table}.get(name, self.table)
-        for table, bar in self.bars.items():
-            for widget in (table, bar):
-                if table is shown:
-                    widget.grid()
-                else:
-                    widget.grid_remove()
+        self.show_view()
         self.show_tools(self.wifi_tools if name == "wifi" else self.device_tools)
         self.wifi.show_adapters(self.wifi.adapters)
         if name == "wifi":
             self.wifi.open()
         self.refresh()
+
+    def show_view(self):
+        """Shows the table of the tab with its scroll bar, or the graph of the Wi-Fi networks, and takes the others away."""
+        shown = {"history": self.history, "wifi": self.wifi.get_view()}.get(self.filter, self.table)
+        for widget in (*self.bars, *self.bars.values(), self.wifi.graph):
+            if widget in (shown, self.bars.get(shown)):
+                widget.grid()
+            else:
+                widget.grid_remove()
+        self.wifi.show_views()
 
     def show_tools(self, tools):
         """Shows what you can do with a device or with a network."""
@@ -1023,7 +1051,7 @@ class App:
         """Finds out again what the chosen devices are, and which ports are open."""
         devices = {mac: self.registry.devices[mac].ips for mac in self.get_chosen() if self.registry.devices[mac].ips}
         if devices and self.connection and self.home:
-            self.worker.add("facts", self.identify, self.connection, devices, True)
+            self.worker.add("facts", self.identify, self.connection, devices, list(devices))
             self.status.configure(text=f"Checking {len(devices)} device{'s' if len(devices) > 1 else ''}, which takes up to a minute")
 
     def forget_chosen(self):
@@ -1187,7 +1215,7 @@ def main():
     registry = Registry(folder, makers)
     registry.record("started")
     app = App(root, registry, worker, lambda rounds: network.look(worker.wait, rounds), identify,
-              lambda fresh, adapter: wifi.look(worker.wait, fresh, adapter), tray)
+              lambda fresh, adapter: wifi.look(worker.wait, fresh, adapter), tray, Listener())
     if "--hidden" in options:
         app.hide()
     else:

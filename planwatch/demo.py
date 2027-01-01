@@ -25,7 +25,7 @@ CONNECTION = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.10", 
 
 def make_facts(name="", make="", model="", services=(), ports=(), source="mDNS", page=""):
     """Returns what identify() would find about a device."""
-    return {"names": {source: name} if name else {}, "make": make, "model": model, "services": list(services),
+    return {"names": {source: name} if name else {}, "make": make, "model": model, "system": "", "services": list(services),
             "types": [], "ports": {str(port): "" for port in ports}, "silent": False, "outside": False, "page": page}
 
 
@@ -62,21 +62,21 @@ MAPPINGS = [{"protocol": "TCP", "outside": "5001", "ip": "192.168.1.30", "port":
 SAFE = ("WPA2", "WPA3")
 ACCESS_POINTS = (
     ("", AccessPoint("3c:84:6a:5e:10:02", "Anna Home", 96, 2437, SAFE, -46, "Wi-Fi 6", make="TP-Link", model="Archer AX55",
-                     load=(4, 31), state="saved")),
+                     load=(4, 31), state="saved", span=(2427, 2447))),
     ("", AccessPoint("3c:84:6a:5e:10:03", "Anna Home", 86, 5180, SAFE, -55, "Wi-Fi 6", make="TP-Link", model="Archer AX55",
-                     load=(5, 12), state="saved")),
-    ("Espressif Inc.", AccessPoint("a0:20:a6:71:0c:3e", "Anna Home", 71, 2412, (), -64, "Wi-Fi 4")),
+                     load=(5, 12), state="saved", span=(5170, 5250))),
+    ("Espressif Inc.", AccessPoint("a0:20:a6:71:0c:3e", "Anna Home", 71, 2412, (), -64, "Wi-Fi 4", span=(2402, 2422))),
     ("", AccessPoint("9e:7b:ef:19:62:d1", "DIRECT-d0-HP M404 LaserJet", 79, 2437, ("WPA2",), -59, "Wi-Fi 4", wps=True,
-                     make="HP", model="LaserJet Pro M404dn")),
-    ("AVM GmbH", AccessPoint("3c:a6:2f:40:8b:17", "FRITZ!Box 7590 KL", 64, 2462, SAFE, -68, "Wi-Fi 6", load=(7, 44))),
-    ("AVM GmbH", AccessPoint("3c:a6:2f:40:8b:18", "FRITZ!Box 7590 KL", 42, 5500, SAFE, -79, "Wi-Fi 6", load=(3, 9))),
-    ("Ubiquiti Inc", AccessPoint("78:8a:20:c3:5f:90", "Corner Cafe", 58, 2412, (), -71, "Wi-Fi 5", load=(11, 62))),
-    ("", AccessPoint("7a:8a:20:c3:5f:90", "Corner Cafe staff", 57, 2412, ("WPA2",), -71, "Wi-Fi 5")),
+                     make="HP", model="LaserJet Pro M404dn", span=(2427, 2447))),
+    ("AVM GmbH", AccessPoint("3c:a6:2f:40:8b:17", "FRITZ!Box 7590 KL", 64, 2462, SAFE, -68, "Wi-Fi 6", load=(7, 44), span=(2452, 2472))),
+    ("AVM GmbH", AccessPoint("3c:a6:2f:40:8b:18", "FRITZ!Box 7590 KL", 42, 5500, SAFE, -79, "Wi-Fi 6", load=(3, 9), span=(5490, 5650))),
+    ("Ubiquiti Inc", AccessPoint("78:8a:20:c3:5f:90", "Corner Cafe", 58, 2412, (), -71, "Wi-Fi 5", load=(11, 62), span=(2402, 2422))),
+    ("", AccessPoint("7a:8a:20:c3:5f:90", "Corner Cafe staff", 57, 2412, ("WPA2",), -71, "Wi-Fi 5", span=(2402, 2422))),
     ("Cisco-Linksys, LLC", AccessPoint("48:f8:b3:02:be:44", "Linksys04417", 49, 2452, ("WPA", "WPA2"), -75, "Wi-Fi 4",
-                                       tkip=True, wps=True, make="Linksys", model="E1200")),
-    ("Cisco Systems, Inc", AccessPoint("00:1b:2a:90:4e:62", "eduroam", 38, 5240, ("WPA2", "802.1X"), -81, "Wi-Fi 6")),
-    ("NETGEAR", AccessPoint("20:e5:2a:0d:71:c8", "grandpa", 33, 2452, ("WEP",), -84, "802.11g")),
-    ("", AccessPoint("aa:5f:81:3c:e0:17", "", 27, 5180, ("WPA2",), -86, "Wi-Fi 5")),
+                                       tkip=True, wps=True, make="Linksys", model="E1200", span=(2422, 2462))),
+    ("Cisco Systems, Inc", AccessPoint("00:1b:2a:90:4e:62", "eduroam", 38, 5240, ("WPA2", "802.1X"), -81, "Wi-Fi 6", span=(5210, 5250))),
+    ("NETGEAR", AccessPoint("20:e5:2a:0d:71:c8", "grandpa", 33, 2452, ("WEP",), -84, "802.11g", span=(2442, 2462))),
+    ("", AccessPoint("aa:5f:81:3c:e0:17", "", 27, 5180, ("WPA2",), -86, "Wi-Fi 5", span=(5170, 5250))),
 )
 IMITATION = ACCESS_POINTS[2][1].mac
 # The Wi-Fi adapters of the made-up computer. The one at USB hears only 2.4 GHz.
@@ -121,7 +121,7 @@ def make_look(joins):
     return look
 
 
-def identify_demo(connection, devices, ports):
+def identify_demo(connection, devices, checked):
     """Returns what the made-up devices are, as identify() does."""
     return {mac: facts for _, mac, _, _, _, facts in (*DEVICES, LATE) if mac in devices}, MAPPINGS
 
@@ -138,7 +138,7 @@ def start_demo(joins, every, quiet=False, with_tray=False):
     tray = Tray(TITLE) if with_tray and WINDOWS else None
     if tray:
         tray.open()
-    return App(tk.Tk(), make_registry(), worker, make_look(joins), identify_demo, look_wifi_demo, tray, every, quiet)
+    return App(tk.Tk(), make_registry(), worker, make_look(joins), identify_demo, look_wifi_demo, tray, every=every, quiet=quiet)
 
 
 def run_demo():
@@ -225,6 +225,23 @@ def run_smoke_test(quiet=False):
         check("Espressif" in copied[-1], "the details of the network are copied")
         app.copy_list()
         check("eduroam" in copied[-1], "the networks are copied")
+        table.selection_set(())
+        app.wifi.view_buttons["graph"].invoke()
+        if quiet:
+            # A window that never shows gives the graph neither a window of its own nor a size.
+            app.wifi.graph.winfo_id()
+            app.wifi.graph.event_generate("<Configure>", width=app.scale(1300), height=app.scale(400))
+
+    def use_graph():
+        graph = app.wifi.graph
+        check(set(graph.curves) == set(app.wifi.points), "the Wi-Fi networks are in the graph")
+        curve = graph.curves[IMITATION]
+        x, y = map(round, curve[len(curve) // 2])
+        for event in ("<Motion>", "<Button-1>"):
+            graph.event_generate(event, x=x, y=y)
+        check(graph.find_withtag("tip"), "the graph tells what is under the mouse")
+        check("imitation" in app.texts[1].get("1.0", "end"), "a click in the graph chooses a network")
+        app.wifi.view_buttons["table"].invoke()
         app.wifi.adapter_menu.invoke(ADAPTERS["usb"])
 
     def use_adapter():
@@ -245,6 +262,7 @@ def run_smoke_test(quiet=False):
     wait_for(lambda: app.notice and app.label.get(), answer)
     wait_for(lambda: late in app.registry.devices and app.registry.devices[late].trust == TRUSTED and app.filter == "wifi"
              and app.wifi.points, use_wifi)
+    wait_for(lambda: app.wifi.graph.curves, use_graph)
     wait_for(lambda: 0 < len(app.wifi.points) < len(ACCESS_POINTS), use_adapter)
     root.after(60000, lambda: (check(False, "the test ended by itself"), root.destroy()))
     root.mainloop()

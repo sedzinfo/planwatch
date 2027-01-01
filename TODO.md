@@ -2,8 +2,8 @@
 
 ## On GitHub
 
-- Push the menu of the Wi-Fi adapters and the search for devices outside the range of the network, then check the
-  run of [build-exe.yml](.github/workflows/build-exe.yml).
+- Push the graph of the Wi-Fi networks and the search for more names, then check the run of
+  [build-exe.yml](.github/workflows/build-exe.yml).
 
 ## To check by hand
 
@@ -16,6 +16,12 @@
 - The tab Wi-Fi on Windows, on a computer that is connected by Wi-Fi: Known has to say `connected`. Then without
   the permission for the location: turn off Location services for a moment, and look for the message and its
   button.
+- The name of a device that joins, on Windows: turn the Wi-Fi of a phone off and on while LanWatch.exe runs. Does
+  the name come, or at least the system, such as Android 14? It comes in at the UDP port 67, so the firewall of
+  Windows or Panda has to allow it first. Does one of them ask? If not, do the steps of the README for the firewall
+  help?
+- A mobile hotspot of Windows that is turned on while LAN Watch runs: it uses that port too, at another address, so
+  both should work.
 - The menu of the Wi-Fi adapters on a Linux computer that has two of them.
 - The start after a login: turn on Start with Windows, sign out and in again, and look for the icon beside the
   clock. On Linux too, where it is Start after login.

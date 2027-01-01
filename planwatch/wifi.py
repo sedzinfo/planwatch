@@ -35,6 +35,8 @@ SIGN_IN = {
 SECURITY = ("WEP", "WPA", "WPA2", "WPA3", "OWE", "802.1X")
 # The standards by their number in Windows (DOT11_PHY_TYPE).
 STANDARDS = {4: "802.11a", 5: "802.11b", 6: "802.11g", 7: "Wi-Fi 4", 8: "Wi-Fi 5", 10: "Wi-Fi 6", 11: "Wi-Fi 7"}
+# Where the channels of each band count from, in MHz. They are 5 MHz apart.
+CHANNEL_0 = {"2.4 GHz": 2407, "5 GHz": 5000, "6 GHz": 5950}
 
 
 class WifiProblem(Exception):
@@ -44,9 +46,10 @@ class WifiProblem(Exception):
 class AccessPoint(NamedTuple):
     """An access point, as it announces itself. A network can have several with the same name.
 
-    The signal is in percent and the level in dBm, the frequency in MHz. security has words of SECURITY, and is empty
-    when there is no password. tkip is an old encryption that it still allows. The load is how many devices are on it
-    and how busy its channel is, in percent. state is "connected" or "saved" when this computer knows the network.
+    The signal is in percent and the level in dBm, the frequency in MHz. span has the lowest and the highest frequency
+    that it uses. security has words of SECURITY, and is empty when there is no password. tkip is an old encryption that
+    it still allows. The load is how many devices are on it and how busy its channel is, in percent. state is
+    "connected" or "saved" when this computer knows the network.
     """
 
     mac: str
@@ -62,6 +65,7 @@ class AccessPoint(NamedTuple):
     model: str = ""
     load: Optional[Tuple[int, int]] = None
     state: str = ""
+    span: Tuple[int, int] = (0, 0)
 
 
 class Look(NamedTuple):
@@ -85,7 +89,7 @@ def get_channel(frequency):
     """Returns the channel of a frequency in MHz."""
     if frequency == 2484:
         return 14
-    return (frequency - (2407 if frequency < 3000 else 5000 if frequency < 5925 else 5950)) // 5
+    return (frequency - CHANNEL_0[get_band(frequency)]) // 5
 
 
 def decode_name(data):
@@ -216,6 +220,57 @@ def read_announcement(data, protected):
     return found
 
 
+def read_span(data, frequency):
+    """Returns the lowest and the highest frequency that an access point uses, in MHz, from its announcement.
+
+    Since Wi-Fi 4 an access point can join channels of 20 MHz to one that is 40, 80, 160 or 320 MHz wide. Each standard
+    says so in an element of its own, and the newest comes last.
+    """
+    middle, width, wide = frequency, 20, None
+    for number, content in read_elements(data):
+        if number == 61 and len(content) > 1 and content[1] & 3 in (1, 3):
+            # Wi-Fi 4: a second channel above or below.
+            middle, width = frequency + (10 if content[1] & 3 == 1 else -10), 40
+        elif number == 192 and len(content) > 2 and content[0]:
+            # Wi-Fi 5: more than 40 MHz. Old devices say 160 with a 2 and only its middle.
+            code, first, second = content[:3]
+            wide = (3, first - 8, first) if code == 2 else (3, first, second)
+        elif number == 255 and content[:1] == b"\x24":
+            # Wi-Fi 6 says it only at 6 GHz, after two parts that can be missing.
+            flags = int.from_bytes(content[1:4], "little")
+            place = 8 + (3 if flags & 0x4000 else 0) + (1 if flags & 0x8000 else 0)
+            if flags & 0x20000 and len(content) > place + 2:
+                wide = (content[place] & 3, content[place + 1], content[place + 2])
+        elif number == 255 and content[:1] == b"\x6a" and len(content) > 8 and content[1] & 1:
+            # Wi-Fi 7.
+            wide = (content[6] & 7, content[7], content[8])
+    if wide:
+        # How often 20 MHz are doubled, then the channel in the middle of up to 80 MHz, and that in the middle of more.
+        code, first, second = wide
+        if code == 3 and abs(second - first) != 8:
+            # Not 160 MHz in one piece: the first piece of 80 has the channel of the access point itself.
+            code = 2
+        width = 20 << code
+        middle = CHANNEL_0[get_band(frequency)] + 5 * (second if code > 2 else first)
+    low, high = middle - width // 2, middle + width // 2
+    # Announcements can be made up. One whose span does not hold its own channel does not count.
+    return (low, high) if width <= 320 and low + 10 <= frequency <= high - 10 else (frequency - 10, frequency + 10)
+
+
+def find_span(frequency, width):
+    """Returns the lowest and the highest frequency of a channel with this width, all in MHz.
+
+    At 5 and 6 GHz wide channels have fixed places. At 2.4 GHz nothing tells whether the second channel is above or below,
+    and most access points choose the side with more room.
+    """
+    if frequency < 3000:
+        low = frequency - (30 if width == 40 and frequency > 2440 else 10)
+    else:
+        start = 5170 if frequency < 5730 else 5735 if frequency < 5925 else 5945
+        low = start + (frequency - 10 - start) // width * width
+    return low, low + width
+
+
 ################################################################################
 # Windows: wlanapi.dll. The types have fixed sizes, so that the tests can use them on Linux too.
 
@@ -273,13 +328,14 @@ def read_points(data, states):
         entry = Announcement.from_buffer_copy(data, start)
         place = start + entry.elements
         name, frequency = decode_name(entry.ssid.name[:entry.ssid.size]), entry.frequency // 1000
+        elements = data[place:place + entry.size]
         # Bit 4 of the capability says that there is a password.
-        found = read_announcement(data[place:place + entry.size], bool(entry.capability & 16))
+        found = read_announcement(elements, bool(entry.capability & 16))
         standard = STANDARDS.get(entry.standard, "")
         points.append(AccessPoint(
             format_mac(bytes(entry.mac).hex(":")), name, min(entry.signal, 100), frequency, level=entry.level,
             standard="Wi-Fi 6E" if standard == "Wi-Fi 6" and get_band(frequency) == "6 GHz" else standard,
-            state=states.get((name, bool(found["security"])), "") if name else "", **found))
+            state=states.get((name, bool(found["security"])), "") if name else "", span=read_span(elements, frequency), **found))
     return points
 
 
@@ -392,6 +448,18 @@ def find_adapters_linux():
     return adapters
 
 
+def list_networks(*options):
+    """Returns the access points that NetworkManager knows, as rows with the fields of listen_linux()."""
+    fields, command = "IN-USE,BSSID,SSID,FREQ,SIGNAL,SECURITY,WPA-FLAGS,RSN-FLAGS", ("device", "wifi", "list", *options)
+    try:
+        return read_nmcli(f"{fields},BANDWIDTH", *command)
+    except WifiProblem as problem:
+        # NetworkManager knows the width of the channels since 1.46, and before that it refuses the question.
+        if "BANDWIDTH" not in str(problem):
+            raise
+        return read_nmcli(fields, *command)
+
+
 def listen_linux(adapters, fresh):
     """Returns the access points that these adapters, one or all of them, hear by MAC address."""
     states = {fields[0]: fields[1] for fields in read_nmcli("DEVICE,STATE", "device")}
@@ -399,14 +467,16 @@ def listen_linux(adapters, fresh):
         raise WifiProblem(TURNED_OFF)
     saved = {fields[0] for fields in read_nmcli("NAME,TYPE", "connection") if fields[1] == "802-11-wireless"}
     points = {}
-    for fields in read_nmcli("IN-USE,BSSID,SSID,FREQ,SIGNAL,SECURITY,WPA-FLAGS,RSN-FLAGS", "device", "wifi", "list",
-                             *(("ifname", *adapters) if len(adapters) == 1 else ()), "--rescan", "yes" if fresh else "no"):
+    for fields in list_networks(*(("ifname", *adapters) if len(adapters) == 1 else ()), "--rescan", "yes" if fresh else "no"):
         used, mac, name, frequency, signal, security, *flags = fields[:8]
         words = {"WPA" if word == "WPA1" else word for word in security.split()}
-        name = clean_text(name)
+        name, frequency = clean_text(name), int(frequency.split()[0])
+        # "80 MHz", or "0 MHz" when the access point does not say it. An old NetworkManager has no such field.
+        width = re.match(r"[1-9]\d*", "".join(fields[8:]))
         point = AccessPoint(
-            format_mac(mac), name, int(signal), int(frequency.split()[0]), tuple(word for word in SECURITY if word in words),
-            tkip="tkip" in " ".join(flags), state="connected" if used == "*" else "saved" if name and name in saved else "")
+            format_mac(mac), name, int(signal), frequency, tuple(word for word in SECURITY if word in words),
+            tkip="tkip" in " ".join(flags), state="connected" if used == "*" else "saved" if name and name in saved else "",
+            span=find_span(frequency, int(width[0]) if width else 20))
         if point.signal >= points.get(point.mac, point).signal:
             points[point.mac] = point
     return points

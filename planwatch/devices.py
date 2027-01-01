@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from planwatch.helpers import format_length, format_moment, join_model, write_file
-from planwatch.identify import guess_kind, is_private
+from planwatch.identify import guess_kind, is_name, is_private
 from planwatch.security import describe_port, get_notes, summarize
 
 NEW, TRUSTED, UNTRUSTED = "new", "trusted", "untrusted"
@@ -25,8 +25,8 @@ GONE = 200
 AWAY = 600
 # For so many seconds after the very first scan, new devices do not open a warning: they are all new then.
 LEARN = 300
-# The names that a device can have, the best first. "system" is this computer's own.
-SOURCES = ("system", "mDNS", "UPnP", "host", "NetBIOS", "DNS")
+# The names that a device can have, the best first. "system" is this computer's own. NetBIOS cuts a name after 15 letters.
+SOURCES = ("system", "mDNS", "UPnP", "host", "LLMNR", "NetBIOS", "DHCP", "DNS")
 # When the history is larger than this, in bytes, only its newest half stays. The log file is never cut.
 LARGEST_HISTORY = 1_000_000
 # The columns of the log file.
@@ -46,7 +46,7 @@ class Device:
     earlier: list = field(default_factory=list)
     first: float = 0
     last: float = 0
-    # What identify() found out, and when.
+    # What identify() and others found out, and when its ports were checked.
     facts: dict = field(default_factory=dict)
     checked: float = 0
     # The ports that were ever open.
@@ -58,19 +58,25 @@ class Device:
         return self.label or next((names[source] for source in SOURCES if names.get(source)), "")
 
     def add_facts(self, facts, now):
-        """Takes in what identify() found. What it did not find this time stays, as a device can be asleep."""
+        """Takes in what identify() found, or a part of it that came in another way.
+
+        What was not found this time stays, as a device can be asleep.
+        """
         old = self.facts
-        asleep = facts["ports"] is None or facts["silent"] and bool(old.get("ports"))
+        asleep = facts.get("ports") is None or facts["silent"] and bool(old.get("ports"))
+        system, before = facts.get("system", ""), old.get("system", "")
         self.facts = {
-            "names": {**old.get("names", {}), **facts["names"]},
-            "make": facts["make"] or old.get("make", ""),
-            "model": facts["model"] or old.get("model", ""),
-            "services": facts["services"] or old.get("services", []),
-            "types": facts["types"] or old.get("types", []),
+            "names": {**old.get("names", {}), **facts.get("names", {})},
+            "make": facts.get("make") or old.get("make", ""),
+            "model": facts.get("model") or old.get("model", ""),
+            # "Android 14" says more than "Android".
+            "system": before if before.startswith(system) else system,
+            "services": facts.get("services") or old.get("services", []),
+            "types": facts.get("types") or old.get("types", []),
             "ports": old.get("ports") if asleep else facts["ports"],
             "silent": old.get("silent", False) if asleep else facts["silent"],
-            "outside": facts["outside"],
-            "page": facts["page"] or old.get("page", ""),
+            "outside": facts.get("outside", old.get("outside", False)),
+            "page": facts.get("page") or old.get("page", ""),
         }
         if not asleep:
             self.checked = now
@@ -123,8 +129,9 @@ def read_device(mac, data):
         first=read_number(data.get("first")),
         last=read_number(data.get("last")),
         facts={
-            "names": read_pairs(facts.get("names")),
-            **{key: facts[key] if isinstance(facts.get(key), str) else "" for key in ("make", "model", "page")},
+            # An older version of the app can have kept what is no name.
+            "names": {source: name for source, name in read_pairs(facts.get("names")).items() if is_name(name)},
+            **{key: facts[key] if isinstance(facts.get(key), str) else "" for key in ("make", "model", "system", "page")},
             **{key: read_texts(facts.get(key)) for key in ("services", "types")},
             "ports": {port: text for port, text in read_pairs(ports).items() if port.isascii() and port.isdigit()}
             if isinstance(ports, dict) else None,
@@ -216,7 +223,7 @@ class Registry:
             if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac) and isinstance(values, dict):
                 self.devices[mac] = read_device(mac, values)
         settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
-        kinds = {"theme": str, "log": str, "adapter": str, "ports": bool, "told": bool, "every": int}
+        kinds = {"theme": str, "log": str, "adapter": str, "view": str, "ports": bool, "told": bool, "every": int}
         self.settings = {name: value for name, value in settings.items() if type(value) is kinds.get(name)}
         self.routers = read_texts(data.get("routers"))
         self.created = read_number(data.get("created"))
@@ -384,7 +391,7 @@ class Registry:
         # Only a device that answered before can have a port that was closed then.
         answered = device.facts.get("ports") is not None and not device.facts.get("silent")
         device.add_facts(facts, time.time() if now is None else now)
-        for port in facts["ports"] or ():
+        for port in facts.get("ports") or ():
             if port not in device.opened:
                 device.opened.append(port)
                 if answered:
@@ -436,8 +443,8 @@ class Registry:
         return self.makers.find(device.mac) or ("private address" if is_private(device.mac) else "")
 
     def get_model(self, device):
-        """Returns the make and the model of a device, as it gives them itself."""
-        return join_model(device.facts.get("make", ""), device.facts.get("model", ""))
+        """Returns the make and the model of a device, as it gives them itself, or at least its system, such as Android 14."""
+        return join_model(device.facts.get("make", ""), device.facts.get("model", "")) or device.facts.get("system", "")
 
     def get_kind(self, device):
         """Returns what sort of device it is, or an empty text."""
