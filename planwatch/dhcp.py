@@ -1,40 +1,116 @@
-"""Hears what devices say when they join the network: the name that they tell the router, and what system they have.
+"""Hears what devices say when they join the network, and finds out who gives out the IP addresses (DHCP).
 
-A device that joins asks for an IP address (DHCP). It does not know the router yet, so its question goes to everybody,
-and most devices put their name in it, also phones that answer nothing later on. This only listens. What they say can be
-made up, as the answers in identify.py, so it is cleaned and cut too.
+A device that joins asks for an IP address. It does not know the router yet, so its question goes to everybody, and most
+devices put their name in it, also phones that answer nothing later on. The Listener only listens. find_servers() asks such
+a question itself: one server answers in most networks, the router, and a second one can lead the devices through itself.
+What all of them say can be made up, as the answers in identify.py, so it is cleaned and cut too.
 """
 
+import os
 import re
+import select
 import socket
+import time
+from typing import NamedTuple
 
 from planwatch.helpers import WINDOWS, clean_text
 from planwatch.identify import is_name
 
-PORT = 67
-# How many questions are read at once, so that a device that sends them without end does not stop the window.
+# The port of the servers, that of the devices that ask, and the address of everybody on the network.
+PORT, ASKING = 67, 68
+EVERYBODY = "255.255.255.255"
+# How a question and an answer start, and what is before their options.
+QUESTION, REPLY = b"\1\1\6", b"\2\1\6"
+MAGIC = b"\x63\x82\x53\x63"
+# The seconds that the servers have for an answer. Some look first whether the address that they offer is free.
+ANSWER_TIME = 3
+# How many questions are read at once, so that a device that sends them without end does not stop the window, and how many
+# servers count.
 MOST = 100
+MOST_SERVERS = 10
+
+
+class Server(NamedTuple):
+    """A server that gives out IP addresses, with the router and the name servers (DNS) that it tells the devices to use."""
+
+    ip: str
+    router: str = ""
+    names: tuple = ()
+
+
+def read_options(packet, start):
+    """Returns the options of a packet by their number. start is QUESTION or REPLY, and anything else is a ValueError."""
+    if packet[:3] != start or packet[236:240] != MAGIC:
+        raise ValueError("another packet")
+    options, place = {}, 240
+    while place + 1 < len(packet) and packet[place] != 255:
+        number, size = packet[place], packet[place + 1]
+        if number:
+            options.setdefault(number, packet[place + 2:place + 2 + size])
+            place += 2 + size
+        else:
+            # A zero only fills up the room between two others.
+            place += 1
+    return options
 
 
 def read_request(packet):
     """Returns the MAC address of a device that asks for an IP address, and what it says about itself: some of the facts
     that identify() returns. Anything else is a ValueError.
     """
-    if packet[:3] != b"\1\1\6" or packet[236:240] != b"\x63\x82\x53\x63":
-        raise ValueError("not a question for an IP address")
-    options, place = {}, 240
-    while place + 1 < len(packet) and packet[place] != 255:
-        number, size = packet[place], packet[place + 1]
-        if number:
-            options.setdefault(number, packet[place + 2:place + 2 + size].decode("utf-8", "replace"))
-            place += 2 + size
-        else:
-            # A zero only fills up the room between two others.
-            place += 1
+    options = {number: value.decode("utf-8", "replace") for number, value in read_options(packet, QUESTION).items()}
     name, kind = clean_text(options.get(12, "")), options.get(60, "")
     android = re.match(r"android-dhcp-(\d+)", kind)
     system = f"Android {android[1]}" if android else "Windows" if kind == "MSFT 5.0" else ""
     return packet[28:34].hex(":"), {"names": {"DHCP": name} if is_name(name) else {}, "system": system}
+
+
+def read_offer(packet, number):
+    """Returns the router and the name servers in the answer to a question with this number, or a ValueError."""
+    options = read_options(packet, REPLY)
+    if packet[4:8] != number:
+        raise ValueError("the answer to another question")
+    routers, names = ([socket.inet_ntoa(value[at:at + 4]) for at in range(0, len(value) - 3, 4)]
+                      for value in (options.get(3, b""), options.get(6, b"")))
+    return routers[0] if routers else "", tuple(names)
+
+
+def find_servers(connection):
+    """Returns the Servers that give out IP addresses on the network, or None when this computer can't ask.
+
+    It asks as it did when it joined, with its own MAC address, and takes none of the addresses that they offer.
+    """
+    number, mac = os.urandom(4), bytes.fromhex(connection.mac.replace(":", ""))
+    # The answer has to go to everybody (the bit in 0x80), as the system drops one that goes to an address that it does not
+    # have. The options are: a question, who asks, and what it wants to know, which is the mask, the router and the names.
+    question = (QUESTION + b"\0" + number + b"\0\0\x80" + bytes(17) + mac).ljust(236, b"\0") + MAGIC \
+        + b"\x35\1\1" + b"\x3d\7\1" + mac + b"\x37\3\1\3\6" + b"\xff"
+    found = {}
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            # The system itself can be at this port too.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if not WINDOWS:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, connection.adapter.encode())
+            sock.bind((connection.ip if WINDOWS else "", ASKING))
+        except OSError:
+            # On Linux only root may.
+            return None
+        for _ in range(2):
+            try:
+                sock.sendto(question.ljust(300, b"\0"), (EVERYBODY, PORT))
+            except OSError:
+                return None
+            end = time.monotonic() + ANSWER_TIME
+            while select.select([sock], [], [], max(0, end - time.monotonic()))[0]:
+                try:
+                    packet, (ip, _) = sock.recvfrom(9000)
+                    if len(found) < MOST_SERVERS:
+                        found[ip] = Server(ip, *read_offer(packet, number))
+                except (OSError, ValueError):
+                    pass
+    return [found[ip] for ip in sorted(found)]
 
 
 class Listener:

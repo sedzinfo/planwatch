@@ -1,5 +1,5 @@
-"""What about a device matters for the security of the network, in words: its open ports, the ports that the
-router opens to the internet for it, and its MAC address.
+"""What about a device matters for the security of the network, in words: the warnings about it, its open ports, the
+ports that the router opens to the internet for it, and its MAC address.
 """
 
 # How much a note matters: a warning is something to act on, a hint something to know before you trust a device.
@@ -48,6 +48,8 @@ PORTS = {
 }
 # What Tailscale, a VPN between your own devices, has the router open: the protocol, the port and the text.
 TAILSCALE = ("UDP", "41641", "tailscale-portmap")
+# What to do about a warning.
+ACCEPT = "If you know why, or all is well, press Trust. Then this warning goes away and does not come back"
 
 
 def describe_port(port, greeting=""):
@@ -56,19 +58,29 @@ def describe_port(port, greeting=""):
     return f"Port {port}, {name}: {text}" + (f" ({greeting})" if greeting else "")
 
 
-def get_notes(device, maker, private, mappings, earlier):
+def is_tailscale(mapping):
+    """Returns whether a port that the router opens to the internet looks like that of Tailscale."""
+    return (mapping["protocol"], mapping["port"], mapping["text"]) == TAILSCALE
+
+
+def describe_mapping(mapping):
+    """Returns a line about a port that the router opens to the internet."""
+    return f"Open to the internet: the router sends {mapping['protocol']} port {mapping['outside']} to its port " \
+           f"{mapping['port']}" + (f" ({mapping['text']})" if mapping["text"] else "")
+
+
+def get_notes(device, maker, private, mappings, earlier, remarks=()):
     """Returns the notes about a device, those that matter most first: (level, short text, text).
 
     mappings are the ports that the router opens to the internet, or None when it does not say. earlier is the
-    name of a trusted device that had the same IP address before, or an empty text. The short text of a warning
-    is for the table.
+    name of a trusted device that had the same IP address before, or an empty text. remarks are texts about checks
+    that went well. The short text of a warning is for the table.
     """
     notes = []
     for mapping in mappings or ():
         if mapping["ip"] in device.ips:
-            text = f"Open to the internet: the router sends {mapping['protocol']} port {mapping['outside']} " \
-                   f"to its port {mapping['port']}" + (f" ({mapping['text']})" if mapping["text"] else "")
-            if (mapping["protocol"], mapping["port"], mapping["text"]) == TAILSCALE:
+            text = describe_mapping(mapping)
+            if is_tailscale(mapping):
                 notes.append((HINT, "", text + ". That is how Tailscale connects your own devices, if you use it"))
             else:
                 notes.append((WARNING, "open to the internet", text))
@@ -99,8 +111,12 @@ def get_notes(device, maker, private, mappings, earlier):
         notes.append((INFO, "", f"None of the {len(PORTS)} ports that are checked is open"))
     elif ports is None:
         notes.append((INFO, "", "Its ports were not checked yet"))
+    notes += [(INFO, "", remark) for remark in remarks]
+    # What happened comes first. It says all of a note about the same port.
+    alarms = [(WARNING, key.partition(":")[0], text) for key, text in device.alarms.items()]
+    notes = [note for note in notes if not any(note[2] in text for _, _, text in alarms)]
     order = (WARNING, HINT, INFO)
-    return sorted(notes, key=lambda note: order.index(note[0]))
+    return [*alarms, *([(HINT, "", ACCEPT)] if alarms else ()), *sorted(notes, key=lambda note: order.index(note[0]))]
 
 
 def summarize(notes, ports):

@@ -37,7 +37,8 @@ class Table(ttk.Treeview):
 
     def cut_again(self, event=None):
         """Has the texts cut again at the next tick, as the columns can have other widths now."""
-        self.app.next_refresh = 0
+        # Tk gives the columns their new widths only when it is idle.
+        self.after_idle(setattr, self.app, "next_refresh", 0)
 
     def cut_text(self, text, column, font):
         """Returns a text as it fits in its column, with three dots if it is cut. Tk would stop in the middle of a letter."""

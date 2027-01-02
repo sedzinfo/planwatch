@@ -13,9 +13,12 @@ from pathlib import Path
 
 from planwatch.app import TITLE, App
 from planwatch.devices import NEW, TRUSTED, UNTRUSTED, Device, Registry
+from planwatch.dhcp import Server
 from planwatch.helpers import WINDOWS
+from planwatch.names import NAMES, Answer
 from planwatch.network import Connection
 from planwatch.security import describe_port
+from planwatch.trap import TRAPS
 from planwatch.tray import Tray
 from planwatch.wifi import AccessPoint, Look
 from planwatch.worker import Worker
@@ -23,10 +26,10 @@ from planwatch.worker import Worker
 CONNECTION = Connection(ipaddress.ip_network("192.168.1.0/24"), "192.168.1.10", "04:7c:16:2b:90:11", "192.168.1.1")
 
 
-def make_facts(name="", make="", model="", services=(), ports=(), source="mDNS", page=""):
+def make_facts(name="", make="", model="", services=(), ports=(), source="mDNS", page="", key=""):
     """Returns what identify() would find about a device."""
     return {"names": {source: name} if name else {}, "make": make, "model": model, "system": "", "services": list(services),
-            "types": [], "ports": {str(port): "" for port in ports}, "silent": False, "outside": False, "page": page}
+            "types": [], "ports": {str(port): "" for port in ports}, "silent": False, "outside": False, "page": page, "key": key}
 
 
 # The last number of the IP address, the MAC address, whether it is trusted, the name that the user gave it, the
@@ -47,7 +50,8 @@ DEVICES = (
     (30, "00:11:32:a5:4e:18", TRUSTED, "", "Synology Incorporated",
      make_facts("DiskStation", "Synology", "DS220+", ("_smb._tcp", "_http._tcp"), (22, 80, 443, 445, 5000, 5001))),
     (31, "d8:3a:dd:60:71:b2", TRUSTED, "", "Raspberry Pi Trading Ltd",
-     make_facts("raspberrypi", services=("_ssh._tcp",), ports=(22,), source="host")),
+     make_facts("raspberrypi", services=("_ssh._tcp",), ports=(22,), source="host",
+                key="ssh-ed25519 SHA256:pkBIoRoHqcj79cpSs/8g48ZdIqRMLWl9n73LoIgbNFo")),
     (40, "ec:b5:fa:07:d3:5c", TRUSTED, "", "Philips Lighting BV",
      make_facts("Hue Bridge", "Signify", "Hue Bridge 2015", ("_hue._tcp",), (80, 443), "UPnP")),
     (52, "44:19:b6:8d:20:f4", UNTRUSTED, "", "Hangzhou Hikvision Digital Technology Co.,Ltd.",
@@ -56,7 +60,14 @@ DEVICES = (
 )
 # This one joins while the demo runs.
 LATE = (63, "7e:52:c4:9d:08:36", NEW, "", "", make_facts("Galaxy-S24", source="DNS"))
+# The milliseconds that they take to answer a ping, by the last number of the IP address. The phones and the camera do not.
+PINGS = {1: 0, 12: 4, 20: 1, 25: 0, 30: 0, 31: 2, 40: 3, 57: 38}
 MAPPINGS = [{"protocol": "TCP", "outside": "5001", "ip": "192.168.1.30", "port": "5001", "text": "DSM"}]
+# What the router says when it is asked for an IP address (DHCP) and for names (DNS).
+SERVERS = [Server("192.168.1.1", "192.168.1.1", ("192.168.1.1",))]
+ANSWERS = [Answer(server, name, "203.0.113.7") for server in ("", "192.168.1.1") for name in NAMES]
+# Who touches the trap ports while the demo runs: the Raspberry Pi.
+TOUCHED = {"192.168.1.31": [23, 2323]}
 # The access points around, and the makers of their cards. The first two are in the router, and the third is an
 # imitation of them.
 SAFE = ("WPA2", "WPA3")
@@ -83,6 +94,25 @@ IMITATION = ACCESS_POINTS[2][1].mac
 ADAPTERS = {"inside": "Intel Wi-Fi 6 AX200 160MHz", "usb": "TP-Link Wireless USB Adapter"}
 
 
+class DemoTrap:
+    """Trap ports that somebody touches only when the demo says so."""
+
+    def __init__(self):
+        self.touched = {}
+
+    def open(self, own):
+        """Opens no port."""
+
+    def get_ports(self):
+        """Returns the ports that the app would have as traps."""
+        return TRAPS
+
+    def take(self):
+        """Returns who touched them."""
+        touched, self.touched = self.touched, {}
+        return touched
+
+
 class DemoMakers:
     """The makers of the made-up network cards."""
 
@@ -103,9 +133,11 @@ def make_registry():
         since = registry.created if trust == TRUSTED else now - 2 * 24 * 3600
         registry.devices[mac] = Device(mac, trust, label, [f"192.168.1.{number}"], [], since, now - 60, dict(facts),
                                        now - 3600, list(facts["ports"]))
+    # That the network drive can be reached from the internet was all right.
+    registry.devices[DEVICES[6][1]].accepted = ["open to the internet: port 5001"]
     registry.record("started", now=now - 2 * 24 * 3600)
     registry.record("new device", registry.devices[DEVICES[10][1]], now=now - 2 * 24 * 3600 + 3000)
-    registry.record("port opened", registry.devices[DEVICES[9][1]], describe_port(23), now - 7000)
+    registry.record("risky port opened", registry.devices[DEVICES[9][1]], describe_port(23), now - 7000)
     return registry
 
 
@@ -123,7 +155,13 @@ def make_look(joins):
 
 def identify_demo(connection, devices, checked):
     """Returns what the made-up devices are, as identify() does."""
-    return {mac: facts for _, mac, _, _, _, facts in (*DEVICES, LATE) if mac in devices}, MAPPINGS
+    return {mac: facts for _, mac, _, _, _, facts in (*DEVICES, LATE) if mac in devices}
+
+
+def ping_demo(addresses):
+    """Returns the milliseconds that the made-up devices take to answer, as ping_all() does."""
+    times = {f"192.168.1.{number}": milliseconds for number, milliseconds in PINGS.items()}
+    return {address: times[address] for address in addresses if address in times}
 
 
 def look_wifi_demo(fresh, adapter="all"):
@@ -138,12 +176,15 @@ def start_demo(joins, every, quiet=False, with_tray=False):
     tray = Tray(TITLE) if with_tray and WINDOWS else None
     if tray:
         tray.open()
-    return App(tk.Tk(), make_registry(), worker, make_look(joins), identify_demo, look_wifi_demo, tray, every=every, quiet=quiet)
+    checks = {"mappings": lambda connection: MAPPINGS, "addresses": lambda connection: (SERVERS, ANSWERS)}
+    return App(tk.Tk(), make_registry(), worker, make_look(joins), identify_demo, look_wifi_demo, tray, trap=DemoTrap(),
+               checks=checks, ping=ping_demo, every=every, quiet=quiet)
 
 
 def run_demo():
     """Shows the app with the made-up devices until it is closed. Returns the exit code."""
     app = start_demo(joins=2, every=4)
+    app.root.after(30000, lambda: app.trap.touched.update(TOUCHED))
     app.root.protocol("WM_DELETE_WINDOW", app.quit)
     app.show()
     app.root.mainloop()
@@ -176,7 +217,7 @@ def run_smoke_test(quiet=False):
         for name in app.filter_buttons:
             app.filter_buttons[name].invoke()
         app.filter_buttons["all"].invoke()
-        for column in ("ip", "ip", "last", "security", "trust"):
+        for column in ("ip", "ip", "last", "security", "ping", "trust"):
             app.table.sort_by(column)
         app.query.set("camera")
         check(len(app.table.get_children()) == 1, "the search finds the camera")
@@ -196,6 +237,10 @@ def run_smoke_test(quiet=False):
         for switch in app.switches.values():
             switch.turn()
             root.update_idletasks()
+        for name, choice in app.choices.items():
+            for on in (False, True):
+                choice.set(on)
+                app.set_choice(name)
         check("Garage camera" in log.read_text(encoding="utf-8-sig"), "the log file has the devices")
         app.interval.set(300)
         app.set_interval()
@@ -204,6 +249,7 @@ def run_smoke_test(quiet=False):
         app.plan_scan()
 
     def answer():
+        check(app.table.set(DEVICES[0][1], "ping") == "<1 ms", "the router answers a ping")
         check(app.notice is not None, "the new device has a warning")
         if app.notice:
             app.notice.buttons["Trust"].invoke()
@@ -211,10 +257,22 @@ def run_smoke_test(quiet=False):
         app.buttons["Forget"].invoke()
         app.hide()
         root.after(300, app.show)
-        root.after(600, app.filter_buttons["wifi"].invoke)
+        app.trap.touched = dict(TOUCHED)
+
+    def use_warning():
+        pi = app.registry.devices[DEVICES[7][1]]
+        check(pi.alarms and app.notice, "the device that touched a trap has a warning")
+        if app.notice:
+            app.notice.buttons["Trust"].invoke()
+        check(pi.accepted and not pi.alarms and not app.notice, "the warning is answered")
+        root.after(300, app.filter_buttons["wifi"].invoke)
 
     def use_wifi():
         table = app.wifi.table
+        check(app.wifi_notice is not None, "the imitation of a network has a warning")
+        if app.wifi_notice:
+            app.wifi_notice.buttons["Show"].invoke()
+        check(table.selection() == (IMITATION,), "the warning shows the imitation in the table")
         check(len(table.get_children()) == len(ACCESS_POINTS), "the Wi-Fi networks are in the table")
         for column in ("name", "channel", "security", "state", "signal"):
             table.sort_by(column)
@@ -260,8 +318,9 @@ def run_smoke_test(quiet=False):
     wait_for(lambda: app.last_scan, use_table)
     wait_for(lambda: app.table.selection(), use_details)
     wait_for(lambda: app.notice and app.label.get(), answer)
+    wait_for(lambda: app.notice and DEVICES[7][1] in app.warned, use_warning)
     wait_for(lambda: late in app.registry.devices and app.registry.devices[late].trust == TRUSTED and app.filter == "wifi"
-             and app.wifi.points, use_wifi)
+             and app.wifi.looks > 1, use_wifi)
     wait_for(lambda: app.wifi.graph.arches, use_graph)
     wait_for(lambda: 0 < len(app.wifi.points) < len(ACCESS_POINTS), use_adapter)
     root.after(60000, lambda: (check(False, "the test ended by itself"), root.destroy()))

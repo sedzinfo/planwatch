@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from planwatch import autostart
-from planwatch.helpers import WINDOWS, clean_text, format_length, format_mac, take_lock, write_file
+from planwatch.helpers import WINDOWS, clean_text, format_length, format_mac, join_words, take_lock, write_file
 from planwatch.icon import ALERT, CALM, SIZES, draw_icon, make_ico, make_png
 from planwatch.tray import NIN_BALLOONUSERCLICK, WM_APP, WM_LBUTTONUP, Tray
 from planwatch.worker import Worker
@@ -24,6 +24,10 @@ class TestTexts(unittest.TestCase):
         self.assertEqual(clean_text("  TV\r\n\x1b[31m\u202e in\tthe room "), "TV [31m in the room")
         self.assertEqual(clean_text("Τηλεόραση"), "Τηλεόραση")
         self.assertEqual(len(clean_text("x" * 1000)), 60)
+
+    def test_lists_of_words(self):
+        for words, text in (("a", "a"), ("ab", "a and b"), ("abc", "a, b and c")):
+            self.assertEqual(join_words(iter(words)), text)
 
     def test_formats(self):
         self.assertEqual(format_mac("D8-3A-DD-00-00-01"), "d8:3a:dd:00:00:01")

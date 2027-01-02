@@ -34,6 +34,12 @@ def join_model(make, model):
     return model if model.lower().startswith(make.lower()) else f"{make} {model}".strip()
 
 
+def join_words(words):
+    """Returns words as in a sentence: a, b and c."""
+    *first, last = words
+    return f"{', '.join(first)} and {last}" if first else last
+
+
 def format_moment(moment):
     """Returns a time as date, hour and minute."""
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(moment))

@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 from planwatch.helpers import format_length, format_moment, join_model, write_file
-from planwatch.identify import guess_kind, is_name, is_private
-from planwatch.security import describe_port, get_notes, summarize
+from planwatch.identify import KEYS, guess_kind, is_name, is_private
+from planwatch.security import INFO, PORTS, describe_port, get_notes, summarize
 
 NEW, TRUSTED, UNTRUSTED = "new", "trusted", "untrusted"
 TRUST = {NEW: "New", TRUSTED: "Trusted", UNTRUSTED: "Not trusted"}
@@ -27,6 +27,14 @@ AWAY = 600
 LEARN = 300
 # The names that a device can have, the best first. "system" is this computer's own. NetBIOS cuts a name after 15 letters.
 SOURCES = ("system", "mDNS", "UPnP", "host", "LLMNR", "NetBIOS", "DHCP", "DNS")
+# The names that tell whether a device is still the same one. The router keeps the one of DNS for the MAC address, whoever
+# has that now, and a device can have several UPnP pages, each with a name of its own.
+OWN_NAMES = ("mDNS", "host", "LLMNR", "NetBIOS", "DHCP")
+# The events that open a warning. They are red in the history.
+ALARMS = ("risky port opened", "opened to the internet", "trap touched", "device changed", "second DHCP server",
+          "DHCP changed", "false address", "new access point")
+# A device that always says something else gets no more warnings than this at a time, and no more of it is kept.
+MOST_ALARMS = 20
 # When the history is larger than this, in bytes, only its newest half stays. The log file is never cut.
 LARGEST_HISTORY = 1_000_000
 # The columns of the log file.
@@ -51,6 +59,11 @@ class Device:
     checked: float = 0
     # The ports that were ever open.
     opened: list = field(default_factory=list)
+    # What it ever said about itself, by who or what said it. See get_marks().
+    marks: dict = field(default_factory=dict)
+    # The warnings that wait for an answer, by what they are about, and those that the user found to be all right.
+    alarms: dict = field(default_factory=dict)
+    accepted: list = field(default_factory=list)
 
     def get_name(self):
         """Returns the name that the user gave it, else the best that it has itself, else an empty text."""
@@ -77,6 +90,7 @@ class Device:
             "silent": old.get("silent", False) if asleep else facts["silent"],
             "outside": facts.get("outside", old.get("outside", False)),
             "page": facts.get("page") or old.get("page", ""),
+            "key": facts.get("key") or old.get("key", ""),
         }
         if not asleep:
             self.checked = now
@@ -90,12 +104,18 @@ class Event(NamedTuple):
     text: str
 
 
+def find_router(connection, found):
+    """Returns the MAC address of the router in what a scan found, or an empty text when it did not answer."""
+    return next((mac for mac, ips in found.items() if connection.gateway in ips), "")
+
+
 class Sighting(NamedTuple):
-    """What a scan means: whether this is a network to watch, the devices to warn about, and, when the router
-    has another MAC address than before, the old one and the new one."""
+    """What a scan means: whether this is a network to watch, the devices to warn about, those that are new or back
+    after a while, and, when the router has a MAC address that is not known to be yours, the one before and this one."""
 
     home: bool
     warn: list
+    back: tuple = ()
     router: tuple = ()
 
 
@@ -109,6 +129,11 @@ def read_pairs(value):
     if not isinstance(value, dict):
         return {}
     return {key: text for key, text in value.items() if isinstance(text, str)}
+
+
+def read_groups(value, kind):
+    """Returns the values of one kind, lists or dictionaries, in a dictionary of the file."""
+    return {key: group for key, group in value.items() if isinstance(group, kind)} if isinstance(value, dict) else {}
 
 
 def read_number(value):
@@ -131,7 +156,7 @@ def read_device(mac, data):
         facts={
             # An older version of the app can have kept what is no name.
             "names": {source: name for source, name in read_pairs(facts.get("names")).items() if is_name(name)},
-            **{key: facts[key] if isinstance(facts.get(key), str) else "" for key in ("make", "model", "system", "page")},
+            **{key: facts[key] if isinstance(facts.get(key), str) else "" for key in ("make", "model", "system", "page", "key")},
             **{key: read_texts(facts.get(key)) for key in ("services", "types")},
             "ports": {port: text for port, text in read_pairs(ports).items() if port.isascii() and port.isdigit()}
             if isinstance(ports, dict) else None,
@@ -139,7 +164,30 @@ def read_device(mac, data):
         },
         checked=read_number(data.get("checked")),
         opened=read_texts(data.get("opened")),
+        marks={kind: read_texts(texts) for kind, texts in read_groups(data.get("marks"), list).items()},
+        alarms=read_pairs(data.get("alarms")),
+        accepted=read_texts(data.get("accepted")),
     )
+
+
+def get_marks(facts):
+    """Returns what a device said about itself that stays the same, by who or what said it.
+
+    These are its names, its system without the version, and its SSH key.
+    """
+    marks = {}
+    for source, name in facts.get("names", {}).items():
+        if source in ("mDNS", "host"):
+            # A device gets such a number when another one has its name already: raspberrypi-2, Living Room TV (2).
+            name = re.sub(r"(-\d{1,2}| \(\d{1,2}\))$", "", name)
+        if source in OWN_NAMES and name:
+            marks[source] = name
+    if facts.get("system"):
+        marks["system"] = facts["system"].split()[0]
+    kind, _, key = facts.get("key", "").partition(" ")
+    if key:
+        marks[kind] = key
+    return marks
 
 
 def read_lan_watch(path):
@@ -179,18 +227,31 @@ class Registry:
         self.makers = makers
         self.devices = {}
         self.settings = {}
-        # The MAC addresses of the routers of your networks, the newest last.
+        # The MAC addresses of the routers of your networks. The one that was there last is at the end.
         self.routers = []
+        # Those that were there in place of your router, until you say that they are yours, and when each was last there.
+        self.strangers = {}
+        # The servers that gave out IP addresses at the first check (DHCP), by the MAC address of the router, and then by
+        # their IP address: what each one told the devices.
+        self.servers = {}
+        # The access points with the name of your Wi-Fi: by this name, and then by MAC address, whether it was there from the
+        # start ("seen"), you said that it is yours ("mine"), or it was not there before ("strange").
+        self.wifi = {}
         # When the first scan was, or 0 before it.
         self.created = 0
         # The ports that the router opens to the internet, or None when it does not say.
         self.mappings = None
         # The network cards of this computer and the router, by MAC address, as the last scan found them.
         self.own, self.router = (), ""
-        # When each device was last there, by a clock that does not jump when Windows sets a wrong time, and
-        # the devices that are there.
+        # When each device was last there, by a clock that does not jump when Windows sets a wrong time, the devices that are
+        # there, and the milliseconds that those took to answer a ping, by MAC address.
         self.seen = {}
         self.online = set()
+        self.pings = {}
+        # The devices with a warning that no window showed yet, and what checks found to be all right, by MAC address and
+        # by the name of the check.
+        self.alarmed = []
+        self.remarks = {}
         self.history = []
         # The rows that are not in the log file yet, as another program can keep it closed for others.
         self.unwritten = []
@@ -223,9 +284,12 @@ class Registry:
             if re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", mac) and isinstance(values, dict):
                 self.devices[mac] = read_device(mac, values)
         settings = data.get("settings") if isinstance(data.get("settings"), dict) else {}
-        kinds = {"theme": str, "log": str, "adapter": str, "view": str, "ports": bool, "told": bool, "every": int}
+        kinds = {"theme": str, "log": str, "adapter": str, "view": str, "ports": bool, "traps": bool, "wifi": bool,
+                 "addresses": bool, "told": bool, "every": int}
         self.settings = {name: value for name, value in settings.items() if type(value) is kinds.get(name)}
         self.routers = read_texts(data.get("routers"))
+        self.servers, self.wifi = ({name: read_pairs(group) for name, group in read_groups(data.get(key), dict).items()}
+                                   for key in ("servers", "wifi"))
         self.created = read_number(data.get("created"))
         try:
             lines = (self.folder / "history.txt").read_text(encoding="utf-8", errors="replace").splitlines()
@@ -242,7 +306,8 @@ class Registry:
         if not self.folder:
             return True
         data = {
-            "created": self.created, "settings": self.settings, "routers": self.routers,
+            "created": self.created, "settings": self.settings, "routers": self.routers, "servers": self.servers,
+            "wifi": self.wifi,
             "devices": {device.mac: {key: value for key, value in vars(device).items() if key != "mac"}
                         for device in self.devices.values()},
         }
@@ -322,7 +387,7 @@ class Registry:
         """
         now = time.time() if now is None else now
         clock = time.monotonic() if clock is None else clock
-        router = next((mac for mac, ips in found.items() if connection.gateway in ips), "")
+        router = find_router(connection, found)
         own = {connection.mac, *connection.cards}
         others = [mac for mac in found if mac not in own]
         known = [mac for mac in others if mac in self.devices]
@@ -331,20 +396,23 @@ class Registry:
             self.created = now
         learning = now - self.created < LEARN
         if not learning and router not in self.routers and others and (router or not known):
-            # A router that was never seen. With less than half of the devices known, it is the network of
+            # A router that is not known. With less than half of the devices known, it is the network of
             # somebody else, as with a laptop. Else it is yours with another router, or one that poses as it.
             if 2 * len(known) < len(others):
                 self.lose_network(now, clock)
                 return Sighting(False, [])
             if self.routers:
-                changed = (self.routers[-1], router)
-                self.record("router changed", note=f"{connection.gateway} was {self.routers[-1]}, and now it is {router}",
-                            now=now)
-        if router and router not in self.routers:
-            self.routers.append(router)
+                # One warning while it is there, and another one each time that it is back after a while.
+                if router not in self.strangers or router != self.router and clock - self.strangers[router] >= AWAY:
+                    changed = (self.routers[-1], router)
+                    self.record("router changed", note=f"{connection.gateway} was {self.routers[-1]}, and now it is {router}",
+                                now=now)
+                self.strangers[router] = clock
+        if learning or not self.routers or router in self.routers:
+            self.accept_router(router)
         self.own, self.router = own, router
 
-        warn = []
+        warn, back = [], []
         # After a start, or after the network was gone, every device comes back: only the log file has those rows.
         again = not self.online
         for mac, ips in found.items():
@@ -367,14 +435,16 @@ class Registry:
             elif mac not in self.online:
                 note = f"after {format_length(away)}" if mac in self.seen and away >= 60 and not again else ""
                 self.record("online", device, note, now, log_only=again)
-            if device.trust != TRUSTED and not learning and mac not in self.online and (fresh or not 0 <= away < AWAY):
-                warn.append(mac)
+            if mac not in self.online and (fresh or not 0 <= away < AWAY):
+                back.append(mac)
+                if (device.trust != TRUSTED or device.alarms) and not learning:
+                    warn.append(mac)
             self.online.add(mac)
         for mac in sorted(self.online - set(found)):
             if clock - self.seen[mac] >= GONE:
                 self.online.discard(mac)
                 self.record("offline", self.devices[mac], now=now)
-        return Sighting(True, warn, changed)
+        return Sighting(True, warn, tuple(back), changed)
 
     def lose_network(self, now=None, clock=None):
         """Takes in that there is no network to watch. A short break, as of the Wi-Fi, does not count."""
@@ -384,7 +454,8 @@ class Registry:
             self.record("no network", now=now)
 
     def add_facts(self, mac, facts, now=None):
-        """Takes in what was found out about a device. A port that opens later on is worth a line in the history."""
+        """Takes in what was found out about a device. A port that opens later on is worth a line in the history, and a
+        warning when it is a risky one."""
         device = self.devices.get(mac)
         if not device:
             return
@@ -394,25 +465,86 @@ class Registry:
         for port in facts.get("ports") or ():
             if port not in device.opened:
                 device.opened.append(port)
-                if answered:
-                    self.record("port opened", device, describe_port(int(port), facts["ports"][port]), now)
+                text = describe_port(int(port), facts["ports"][port])
+                name, level, _ = PORTS.get(int(port), ("", INFO, ""))
+                if answered and level != INFO:
+                    self.alarm(device, "risky port opened", f"{name}: port {port}",
+                               f"It opened a port that was closed before. {text}", now)
+                elif answered:
+                    self.record("port opened", device, text, now)
+        self.compare_marks(device, get_marks(facts), now)
 
-    def accept_router(self, connection, found):
-        """Makes the network of a router one to watch, as the user asked for it."""
-        router = next((mac for mac, ips in found.items() if connection.gateway in ips), "")
-        if router and router not in self.routers:
-            self.routers.append(router)
+    def compare_marks(self, device, marks, now=None):
+        """Warns when a device that you trust seems to be another one, as one that copied its MAC address.
+
+        What it says counts only against what the same source said before, as no device answers everything each time.
+        """
+        known = device.marks
+        other = {kind: mark for kind, mark in marks.items() if known.get(kind) and mark not in known[kind]}
+        # Many devices have the same system, so that one proves nothing.
+        same = any(mark in known.get(kind, ()) for kind, mark in marks.items() if kind != "system")
+        key = next((kind for kind in other if kind in KEYS), "")
+        if device.trust != TRUSTED or device.mac in self.own or len(device.ips) > 1:
+            # Behind some repeaters several devices have the MAC address of the repeater.
+            pass
+        elif key:
+            self.alarm(device, "device changed", f"another SSH key: {other[key]}",
+                       f"It has another SSH key than before: {other[key]} now, and {known[key][-1]} before. That is normal after a "
+                       "new installation of its system. If nobody did that, another device may pose as this one, so don't type "
+                       "a password there", now)
+        elif other and not same:
+            new, old = (", ".join(dict.fromkeys(texts)) for texts in (other.values(), [known[kind][-1] for kind in other]))
+            self.alarm(device, "device changed", f"changed: {new}",
+                       f"It says that it is {new} now, and it was {old} before. That is normal after a new name or a new system. "
+                       "If nobody did that, another device may have copied its MAC address", now)
+        for kind, mark in marks.items():
+            # What it says now comes last.
+            known[kind] = [*(text for text in known.get(kind, ()) if text != mark), mark][-MOST_ALARMS:]
+
+    def find(self, *ips):
+        """Returns the device that is there with the first of these IP addresses that one has, or None."""
+        online = [self.devices[mac] for mac in sorted(self.online)]
+        return next((device for ip in ips for device in online if ip in device.ips), None)
+
+    def alarm(self, device, what, key, text, now=None):
+        """Warns about a device that is there, unless the same warning waits already or the user said that all is well.
+
+        what is the name of the event, one of ALARMS. key says what the warning is about: a few words for the table, and after
+        a colon what makes it another one. In the first minutes after the first start no window opens for it. device is None
+        when this computer does not know its own MAC address, and then there is nothing to warn about.
+        """
+        if not device or key in device.alarms or key in device.accepted or len(device.alarms) >= MOST_ALARMS:
+            return
+        now = time.time() if now is None else now
+        device.alarms[key] = f"{format_moment(now)}: {text}"
+        self.record(what, device, text, now)
+        if now - self.created >= LEARN:
+            self.alarmed.append(device.mac)
+
+    def add_remark(self, device, check, text):
+        """Keeps what a check found to be all right about a device, if there is one, or forgets it with an empty text."""
+        if device:
+            self.remarks.setdefault(device.mac, {})[check] = text
+
+    def accept_router(self, mac):
+        """Takes a router as yours, if there is one, so that its network is one to watch."""
+        if mac:
+            self.routers = [*(other for other in self.routers if other != mac), mac]
 
     ############################################################################
     # What the user decides
 
     def set_trust(self, macs, trust):
-        """Makes devices trusted or not."""
+        """Makes devices trusted or not. Trust also answers the warnings about a device: all is well."""
         for mac in macs:
             device = self.devices.get(mac)
-            if device and device.trust != trust:
+            answered = list(device.alarms) if device and trust == TRUSTED else []
+            if device and (device.trust != trust or answered):
                 device.trust = trust
-                self.record("trusted" if trust == TRUSTED else "not trusted", device)
+                self.record("trusted" if trust == TRUSTED else "not trusted", device, ", ".join(answered))
+            if answered:
+                device.accepted += answered
+                device.alarms = {}
         self.save()
 
     def set_label(self, mac, label):
@@ -465,13 +597,14 @@ class Registry:
     def get_notes(self, device):
         """Returns what about a device matters for security, those that matter most first."""
         return get_notes(device, self.makers.find(device.mac), is_private(device.mac), self.mappings,
-                         self.get_earlier_owner(device))
+                         self.get_earlier_owner(device), filter(None, self.remarks.get(device.mac, {}).values()))
 
     def describe(self, device):
         """Returns the texts of a device for the columns of the table."""
         online = device.mac in self.online
         # With long intervals, what was there in the last scan can be gone by now.
         recent = time.time() - device.last < 300
+        ping = self.pings.get(device.mac) if online else None
         return {
             "online": "\u25cf" if online else "\u25cb",
             "name": device.get_name() or self.get_model(device) or "(no name)",
@@ -482,5 +615,6 @@ class Registry:
             "model": self.get_model(device),
             "kind": self.get_kind(device),
             "security": summarize(self.get_notes(device), device.facts.get("ports")),
+            "ping": "" if ping is None else f"{ping} ms" if ping else "<1 ms",
             "last": "now" if online and recent else format_moment(device.last) if device.last else "never",
         }

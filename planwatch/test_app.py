@@ -10,15 +10,18 @@ from pathlib import Path
 from unittest import mock
 
 from planwatch import app as app_module
-from planwatch.app import COLUMNS, INTERVALS, TITLE, TRIES, App, get_sort_key
+from planwatch.alarms import MINE, SEEN, STRANGE
+from planwatch.app import CHECKS, CHOICES, COLUMNS, INTERVALS, TITLE, TRIES, App, get_sort_key
 from planwatch.demo import (
-    ACCESS_POINTS, ADAPTERS, CONNECTION, DEVICES, IMITATION, LATE, MAPPINGS, DemoMakers, identify_demo, look_wifi_demo, make_registry,
-    run_smoke_test,
+    ACCESS_POINTS, ADAPTERS, ANSWERS, CONNECTION, DEVICES, IMITATION, LATE, MAPPINGS, SERVERS, TOUCHED, DemoMakers,
+    identify_demo, look_wifi_demo, make_registry, ping_demo, run_smoke_test,
 )
 from planwatch.devices import AWAY, LOG, NEW, TRUSTED, UNTRUSTED, Registry
+from planwatch.trap import TRAPS
 from planwatch.wifi import NOT_ALLOWED, TURNED_OFF, Look, get_band
+from planwatch.wifi_tab import WATCH
 
-CAMERA, NEW_ONE = DEVICES[9][1], DEVICES[10][1]
+ROUTER, PI, CAMERA, NEW_ONE = (DEVICES[number][1] for number in (0, 7, 9, 10))
 FOUND = {mac: [f"192.168.1.{number}"] for number, mac, *_ in DEVICES}
 LATER = {**FOUND, LATE[1]: [f"192.168.1.{LATE[0]}"]}
 # A look for Wi-Fi networks that finds none.
@@ -81,6 +84,13 @@ class FakeListener:
         return said
 
 
+class FakeTrap(FakeListener):
+    """Trap ports that somebody touches only in a test."""
+
+    def get_ports(self):
+        return TRAPS if self.own else []
+
+
 def can_open_window():
     """Returns whether a window can open: not on a Linux computer without a screen, as in some workflows."""
     try:
@@ -100,8 +110,8 @@ class TestApp(unittest.TestCase):
 
     def start(self, registry):
         """Opens the app, without a window that shows, and with a clock that stands still between the scans."""
-        self.worker, self.tray, self.listener = FakeWorker(), FakeTray(), FakeListener()
-        self.app = App(tk.Tk(), registry, self.worker, "look", identify_demo, "look_wifi", self.tray, self.listener, quiet=True)
+        self.worker, self.tray, self.listener, self.trap = FakeWorker(), FakeTray(), FakeListener(), FakeTrap()
+        self.app = App(tk.Tk(), registry, self.worker, "look", identify_demo, "look_wifi", self.tray, self.listener, self.trap, quiet=True)
         self.registry = registry
         self.addCleanup(self.close, self.app)
 
@@ -296,9 +306,172 @@ class TestApp(unittest.TestCase):
         self.scan(FOUND)
         for found in (None, {CONNECTION.mac: ["192.168.1.10"], "00:00:5e:00:53:01": ["192.168.1.1"], "00:00:5e:00:53:02": ["192.168.1.2"]}):
             self.scan(found, answer=False)
-            self.assertEqual(self.listener.own, "")
+            self.assertEqual((self.listener.own, self.trap.own), ("", ""))
             self.scan(FOUND)
-            self.assertEqual(self.listener.own, CONNECTION.ip)
+            self.assertEqual((self.listener.own, self.trap.own), (CONNECTION.ip, CONNECTION.ip))
+
+    def test_a_device_that_comes_back_is_asked_again(self):
+        """It can be another one by then, which copied its MAC address."""
+        self.scan(FOUND)
+        for away, asked in ((AWAY - 60, []), (AWAY, [PI])):
+            self.registry.seen[PI] -= away
+            self.registry.online.discard(PI)
+            self.scan(FOUND, answer=False)
+            jobs = [arguments for _, _, arguments in self.worker.jobs]
+            with self.subTest(away):
+                self.assertEqual([checked for _, _, checked in jobs], [asked] if asked else [])
+            self.worker.jobs.clear()
+
+    ############################################################################
+    # The checks beside the scans
+
+    def get_jobs(self):
+        """Returns the names of the jobs that started since the last time, without the scans."""
+        jobs, self.worker.jobs = [name for name, _, _ in self.worker.jobs if name != "scan"], []
+        return jobs
+
+    def test_when_the_checks_run(self):
+        self.app.checks, self.app.next_checks = {name: name for name in CHECKS}, dict.fromkeys(CHECKS, 0)
+        self.tick()
+        self.assertEqual(self.get_jobs(), [])
+        self.app.scanning = False
+        self.scan(FOUND, answer=False)
+        self.assertEqual(self.worker.jobs[-1], ("addresses", "addresses", (CONNECTION,)))
+        self.assertEqual(self.get_jobs(), ["facts", "mappings", "addresses"])
+        # Each waits for its time.
+        for name, seconds in CHECKS.items():
+            self.assertAlmostEqual(self.app.next_checks[name] - time.monotonic(), seconds, delta=2)
+            self.app.next_checks[name] = 0
+            self.tick()
+            self.assertEqual(self.get_jobs(), [name])
+        # Not when it is turned off, without a network, or on that of somebody else.
+        self.registry.settings["addresses"] = False
+        for connection, home, jobs in ((CONNECTION, True, ["mappings"]), (None, True, []), (CONNECTION, False, [])):
+            self.app.connection, self.app.home, self.app.next_checks = connection, home, dict.fromkeys(CHECKS, 0)
+            self.tick()
+            self.assertEqual(self.get_jobs(), jobs)
+
+    def answer_check(self, name, result, error=None):
+        self.worker.results.append((name, result, error))
+        self.tick()
+
+    def test_what_the_checks_find(self):
+        self.scan(FOUND)
+        self.answer_check("mappings", MAPPINGS)
+        # The user found this one to be all right before.
+        self.assertIsNone(self.get_notice())
+        self.answer_check("addresses", (SERVERS, ANSWERS))
+        self.app.choose([ROUTER])
+        notes = self.app.texts[1].get("1.0", "end")
+        for text in ("no other device did", "gave the right addresses of 5 well-known sites"):
+            self.assertIn(text, notes)
+        self.answer_check("mappings", [{**MAPPINGS[0], "ip": "192.168.1.31", "port": "22"}])
+        self.assertEqual(self.get_notice()[:2], ["A warning about a device that you trust", "raspberrypi"])
+        self.app.notice.buttons["Trust"].invoke()
+        self.answer_check("addresses", (SERVERS, [ANSWERS[-1]._replace(right="192.0.2.10")]))
+        self.assertEqual(self.get_notice()[1], "Archer AX55")
+        # Without the internet, or after a move to another network, there is nothing to say.
+        events = list(self.registry.history)
+        self.answer_check("addresses", None, OSError("gone"))
+        for self.app.connection, self.app.home in ((None, True), (CONNECTION, False)):
+            self.answer_check("mappings", [{**MAPPINGS[0], "ip": "192.168.1.52"}])
+        self.assertEqual(self.registry.history, events)
+
+    def test_the_menu_of_the_checks(self):
+        self.app.checks, self.app.next_checks = {name: name for name in CHECKS}, dict.fromkeys(CHECKS, 0)
+        self.scan(FOUND, answer=False)
+        self.registry.remarks["x"] = {"servers": "old"}
+        menu = self.app.choices_button.nametowidget(self.app.choices_button.cget("menu"))
+        labels = [menu.entrycget(number, "label") for number in range(menu.index("end") + 1)]
+        self.assertEqual(labels, [text for _, text in CHOICES])
+        for on in (False, True):
+            for number, (name, _) in enumerate(CHOICES):
+                menu.invoke(number)
+                with self.subTest(name, on=on):
+                    self.assertEqual((self.registry.settings[name], self.app.is_on(name)), (on, on))
+            # What the checks found before is forgotten, and only the trap ports tell right away that they are there.
+            remarks = [text for texts in self.registry.remarks.values() for text in texts.values() if text]
+            self.assertEqual((self.trap.own, len(remarks)), (CONNECTION.ip, 1) if on else ("", 0))
+            self.assertEqual(set(self.app.next_checks.values()), {0})
+            self.app.next_checks = dict.fromkeys(CHECKS, 5)
+        # What was chosen is kept.
+        registry = make_registry()
+        registry.settings["wifi"] = False
+        self.start(registry)
+        self.assertEqual([self.app.choices[name].get() for name, _ in CHOICES], [True, False, True])
+
+    def test_who_touches_a_trap(self):
+        self.scan(FOUND)
+        self.registry.set_trust(list(self.registry.devices), TRUSTED)
+        self.app.refresh()
+        self.assertFalse(self.tray.state[1])
+        self.trap.said = dict(TOUCHED)
+        self.tick()
+        texts = self.get_notice()
+        self.assertEqual(texts[:3], ["A warning about a device that you trust", "raspberrypi", "IP address: 192.168.1.31"])
+        self.assertIn("It connected to ports 23 (Telnet) and 2323 (Telnet) of this computer", texts[3])
+        self.assertIn("press Trust", texts[4])
+        # It is red everywhere, and the line at the top says what to do.
+        self.assertEqual(self.app.table.item(PI, "tags"), (UNTRUSTED,))
+        self.assertIn("\u26a0 touched", self.app.table.set(PI, "security"))
+        self.assertTrue(self.tray.state[1])
+        self.assertIn("There is a warning about raspberrypi.", self.get_text(self.app.banner_text))
+        self.app.notice.buttons["Show"].invoke()
+        self.assertEqual((self.app.table.selection(), self.app.notice), ((PI,), None))
+        self.app.choose([CAMERA])
+        self.app.banner_button.invoke()
+        self.app.buttons["Trust"].invoke()
+        self.assertEqual(self.registry.devices[PI].alarms, {})
+        self.assertNotIn(UNTRUSTED, self.app.table.item(PI, "tags"))
+        self.assertEqual(self.app.banner.winfo_manager(), "")
+        # That was the answer, so it does not come again.
+        self.trap.said = dict(TOUCHED)
+        self.tick()
+        self.assertIsNone(self.get_notice())
+
+    def test_something_new_about_a_device_in_the_warning(self):
+        self.scan(FOUND)
+        self.trap.said = dict(TOUCHED)
+        self.tick()
+        self.registry.alarm(self.registry.devices[PI], "device changed", "changed: kali", "It says that it is kali now")
+        self.tick()
+        self.assertIn("It says that it is kali now.", self.get_notice()[4])
+        self.app.notice.buttons["Don't trust"].invoke()
+        pi = self.registry.devices[PI]
+        self.assertEqual((pi.trust, len(pi.alarms), self.app.notice), (UNTRUSTED, 2, None))
+
+    def test_a_warning_about_this_computer(self):
+        self.scan(FOUND)
+        self.trap.said = {"203.0.113.5": [5555]}
+        self.tick()
+        self.assertEqual(self.get_notice()[:2], ["A warning about this computer", "DESKTOP-ANNA"])
+        self.assertEqual(list(self.app.notice.buttons), ["Show", "Trust"])
+        # A second device shares the window, with a few words about each.
+        self.trap.said = {"192.168.1.52": [23]}
+        self.tick()
+        texts = self.get_notice()
+        self.assertEqual(texts[0], "2 devices on your network to look at")
+        self.assertEqual(texts[1:], ["192.168.1.10   DESKTOP-ANNA   \u26a0 reached from outside",
+                                     "192.168.1.52   IP camera   \u26a0 touched a trap, Telnet"])
+
+    def test_a_device_that_touches_a_trap_before_a_scan_finds_it(self):
+        self.scan(FOUND)
+        ip = LATER[LATE[1]][0]
+        for port in (21, 23):
+            self.trap.said = {ip: [port]}
+            self.tick()
+        # The next scan starts at once, and tells who it is.
+        self.assertEqual((self.app.touched, self.app.scanning, self.get_notice()), ({ip: [21, 23]}, True, None))
+        self.scan(LATER)
+        texts = self.get_notice()
+        self.assertEqual((texts[0], self.app.touched), ("New device on your network", {}))
+        self.assertIn("It connected to ports 21 (FTP) and 23 (Telnet)", " ".join(texts))
+        # What happens on the network of somebody else, or without one, is no matter.
+        self.app.touched = {"192.168.1.99": [23]}
+        self.scan(None, answer=False)
+        self.trap.said = {"192.168.1.99": [23]}
+        self.tick()
+        self.assertEqual((self.app.touched, list(self.registry.devices[CONNECTION.mac].alarms)), ({}, []))
 
     ############################################################################
     # The warnings
@@ -371,6 +544,17 @@ class TestApp(unittest.TestCase):
         self.assertIn(f"192.168.1.1 was {router} before, and now it is 00:00:5e:00:53:01.", labels[1])
         self.app.router_notice.buttons["Close"].invoke()
         self.assertIsNone(self.app.router_notice)
+        self.assertEqual(self.registry.routers, [router])
+
+    def test_another_router_that_is_yours(self):
+        # With a folder, as only then the list is kept.
+        self.registry.folder = self.folder
+        self.scan(FOUND)
+        found = {mac: ips for mac, ips in FOUND.items() if mac != ROUTER}
+        self.scan({**found, "00:00:5e:00:53:01": ["192.168.1.1"]})
+        self.app.router_notice.buttons["It's mine"].invoke()
+        self.assertIsNone(self.app.router_notice)
+        self.assertEqual(Registry(self.folder, DemoMakers()).routers, [ROUTER, "00:00:5e:00:53:01"])
 
     def test_a_device_that_poses_as_the_router(self):
         self.scan(FOUND)
@@ -380,6 +564,16 @@ class TestApp(unittest.TestCase):
         self.scan({**found, CAMERA: ["192.168.1.1", "192.168.1.52"]})
         labels = [child.cget("text") for child in self.app.router_notice.winfo_children()[0].winfo_children() if isinstance(child, tk.Label)]
         self.assertIn("which was IP camera until now", labels[1])
+
+    def test_two_windows_do_not_hide_each_other(self):
+        self.scan(FOUND)
+        self.scan(LATER)
+        self.open_wifi(look_wifi_demo(False), look_wifi_demo(True))
+        first, second = self.app.notice, self.app.wifi_notice
+        self.assertLess(second.top + second.winfo_reqheight(), first.top)
+        # The first has its place again, also when it is made anew.
+        self.app.show_notice()
+        self.assertLessEqual(self.app.notice.top, second.top)
 
     def test_the_icon_says_who_is_there(self):
         self.scan(FOUND)
@@ -453,7 +647,7 @@ class TestApp(unittest.TestCase):
         self.tick()
         return [self.answer_wifi(result) for result in results]
 
-    def test_wifi_networks_are_looked_for_only_while_the_tab_shows(self):
+    def test_wifi_networks_are_looked_for_while_the_tab_shows(self):
         self.scan(FOUND)
         self.assertNotIn("wifi", [name for name, _, _ in self.worker.jobs])
         # What the system knows comes first, and a fresh look follows at once. Then the next one waits for the interval.
@@ -478,6 +672,122 @@ class TestApp(unittest.TestCase):
         self.tick()
         self.assertEqual(self.worker.jobs, [])
         self.assertIn("devices online", self.get_text(self.app.status))
+
+    def test_imitations_are_looked_for_all_the_time(self):
+        self.open_wifi(look_wifi_demo(False), look_wifi_demo(True))
+        self.app.choose_filter("all")
+        tab = self.app.wifi
+        for last, connection, home, on, jobs in (
+                (WATCH - 60, CONNECTION, True, True, []), (WATCH, None, True, True, []), (WATCH, CONNECTION, False, True, []),
+                (WATCH, CONNECTION, True, False, []), (WATCH, CONNECTION, True, True, ["wifi"])):
+            tab.last_end = time.monotonic() - last
+            self.app.connection, self.app.home, self.registry.settings["wifi"] = connection, home, on
+            self.tick()
+            with self.subTest(last=last, connection=connection, home=home, on=on):
+                self.assertEqual(self.get_jobs(), jobs)
+        # After a start it looks soon, also when the computer runs for a minute only. Without your Wi-Fi in the list it does not
+        # look at all: Windows asks about the location when the tab opens.
+        for known in (self.registry.wifi, {}):
+            registry = make_registry()
+            registry.wifi = known
+            with mock.patch.object(time, "monotonic", lambda: 60):
+                self.start(registry)
+                self.scan(FOUND, answer=False)
+                jobs = [arguments for name, _, arguments in self.worker.jobs if name == "wifi"]
+                self.assertEqual(jobs, [(False, "all")] if known else [])
+                # What the system knows comes first here too, and a fresh look follows at once.
+                if known:
+                    self.answer_wifi(look_wifi_demo(False))
+                    self.assertEqual(self.answer_wifi(look_wifi_demo(True)), (True, "all"))
+                    self.tick()
+                    self.assertNotIn("wifi", self.get_jobs())
+
+    def test_the_wifi_of_somebody_else_is_not_yours(self):
+        """Neither on a network that is not watched nor with the check turned off."""
+        self.scan(FOUND)
+        for self.app.connection, self.app.home, self.registry.settings["wifi"] in (
+                (None, True, True), (CONNECTION, False, True), (CONNECTION, True, False), (CONNECTION, True, True)):
+            self.assertEqual(self.registry.wifi, {})
+            self.app.wifi.look_now()
+            self.open_wifi(look_wifi_demo(True))
+        self.assertEqual(list(self.registry.wifi), ["Anna Home"])
+
+    def test_what_the_system_knew_before_does_not_count(self):
+        """An access point of yours can be missing there, and would seem to be new at the next look."""
+        router, found = ACCESS_POINTS[0][1], look_wifi_demo(True)
+        repeater = router._replace(mac="9c:c9:eb:00:00:01")
+        self.open_wifi(found._replace(points={router.mac: router}))
+        self.assertEqual(self.registry.wifi, {})
+        self.open_wifi(found._replace(points={router.mac: router, repeater.mac: repeater}))
+        self.assertIsNone(self.app.wifi_notice)
+        self.assertEqual(self.registry.wifi, {"Anna Home": {router.mac: SEEN, repeater.mac: SEEN}})
+
+    def get_wifi_notice(self):
+        """Returns the texts in the warning about access points, or None without one."""
+        if not self.app.wifi_notice:
+            return None
+        return [child.cget("text") for child in self.app.wifi_notice.winfo_children()[0].winfo_children() if isinstance(child, tk.Label)]
+
+    def test_an_imitation_of_your_wifi(self):
+        self.open_wifi(look_wifi_demo(False), look_wifi_demo(True))
+        texts = self.get_wifi_notice()
+        self.assertEqual(texts[:3], ["Is this access point yours?", "Anna Home",
+                                     f"{IMITATION}, Espressif Inc., no password, signal 71%"])
+        self.assertEqual({mac: state for mac, state in self.registry.wifi["Anna Home"].items()},
+                         {ACCESS_POINTS[0][1].mac: SEEN, ACCESS_POINTS[1][1].mac: SEEN, IMITATION: STRANGE})
+        self.app.choose_filter("all")
+        self.app.query.set("camera")
+        self.app.wifi_notice.buttons["Show"].invoke()
+        self.assertEqual((self.app.wifi_notice, self.app.filter, self.app.wifi.get_chosen().mac), (None, "wifi", IMITATION))
+        # It is told once, but stays red. The answer is in the card too.
+        self.app.wifi.look_now()
+        self.open_wifi(look_wifi_demo(True))
+        self.assertIsNone(self.app.wifi_notice)
+        self.assertEqual(self.app.wifi.table.item(IMITATION, "tags"), (UNTRUSTED,))
+        self.assertTrue(self.app.wifi_mine.instate(["!disabled"]))
+        self.app.wifi_mine.invoke()
+        self.assertEqual((self.registry.wifi["Anna Home"][IMITATION], self.app.wifi.table.set(IMITATION, "state")), (MINE, "yours"))
+        self.assertIn("is an access point of yours", self.registry.history[-1].text)
+        self.assertTrue(self.app.wifi_mine.instate(["disabled"]))
+
+    def test_new_access_points_with_the_name_of_your_wifi(self):
+        self.open_wifi(look_wifi_demo(False), look_wifi_demo(True))
+        self.app.wifi_notice.buttons["It's mine"].invoke()
+        self.assertEqual((self.app.wifi_notice, self.registry.wifi["Anna Home"][IMITATION]), (None, MINE))
+        point = ACCESS_POINTS[0][1]
+        more = {mac: point._replace(mac=mac) for mac in (f"9c:c9:eb:00:00:0{number}" for number in range(8))}
+        found = look_wifi_demo(True)
+        self.app.wifi.look_now()
+        self.open_wifi(found._replace(points={**found.points, **more}))
+        texts = self.get_wifi_notice()
+        self.assertEqual((texts[0], len(texts)), ("Are these access points yours?", 2 + 2 * 6))
+        self.app.wifi.choose("9c:c9:eb:00:00:01")
+        self.assertIn("press It's mine", self.app.texts[1].get("1.0", "end"))
+        # Closed without an answer, they stay strange.
+        self.app.wifi_notice.destroy()
+        self.app.warn_wifi()
+        self.app.wifi_notice.buttons["They are mine"].invoke()
+        self.assertEqual(set(self.registry.wifi["Anna Home"].values()), {SEEN, MINE})
+
+    def test_what_can_be_yours(self):
+        self.open_wifi(look_wifi_demo(False), look_wifi_demo(True))
+        tab = self.app.wifi
+        repeater = ACCESS_POINTS[0][1]._replace(mac="9c:c9:eb:00:00:01")
+        tab.points[repeater.mac] = repeater
+        self.registry.wifi["Anna Home"][repeater.mac] = SEEN
+        self.app.refresh()
+        for mac, can in ((ACCESS_POINTS[0][1].mac, False), (repeater.mac, True), (ACCESS_POINTS[4][1].mac, False), (IMITATION, True)):
+            tab.choose(mac)
+            with self.subTest(mac):
+                self.assertEqual(tab.can_accept(), can)
+        tab.choose(ACCESS_POINTS[4][1].mac)
+        tab.accept_chosen()
+        self.assertNotIn("FRITZ!Box 7590 KL", self.registry.wifi)
+        # A repeater that was there from the start has a hint until you say that it is yours.
+        tab.choose(repeater.mac)
+        self.assertIn("If it is not a repeater", self.app.texts[1].get("1.0", "end"))
+        tab.accept_chosen()
+        self.assertNotIn("If it is not a repeater", self.app.texts[1].get("1.0", "end"))
 
     def test_the_interval_holds_for_wifi_too(self):
         self.open_wifi(NOTHING, look_wifi_demo(True))
@@ -544,6 +854,7 @@ class TestApp(unittest.TestCase):
         for column in table.columns:
             table.column(column, width=400)
         table.cut_again()
+        self.app.root.update_idletasks()
         self.tick()
         rows = table.get_children()
         self.assertEqual([table.set(row, "signal") for row in rows[:3]], ["96%", "86%", "79%"])
@@ -800,6 +1111,53 @@ class TestApp(unittest.TestCase):
             self.app.table.sort_by(column)
             self.assertEqual(len(self.get_rows()), 11)
 
+    def test_the_pings(self):
+        self.app.ping = ping_demo
+        # An address outside the range of the network leads somewhere else, and this computer needs no ping.
+        found = {**FOUND, ROUTER: ["192.168.1.1", "10.0.0.138"], CAMERA: ["192.168.1.52", "192.168.1.57", "192.168.1.12"]}
+        self.scan(found, answer=False)
+        # They come before the questions to the devices.
+        self.assertEqual([name for name, _, _ in self.worker.jobs], ["pings", "facts"])
+        job = self.worker.jobs.pop(0)
+        addresses = [ip for ips in found.values() for ip in ips if ip not in ("10.0.0.138", CONNECTION.ip)]
+        self.assertEqual(job[1:], (ping_demo, (addresses,)))
+        self.worker.results.append(("pings", ping_demo(*job[2]), None))
+        self.tick()
+        # Of a device with several addresses, the one that answers first counts.
+        shown = {mac: self.app.table.set(mac, "ping") for mac in (ROUTER, PI, CAMERA, DEVICES[3][1], CONNECTION.mac)}
+        self.assertEqual(shown, {ROUTER: "<1 ms", PI: "2 ms", CAMERA: "4 ms", DEVICES[3][1]: "", CONNECTION.mac: ""})
+        self.app.choose([PI])
+        self.assertIn("Ping\t2 ms\n", self.app.texts[0].get("1.0", "end"))
+        # Those that do not answer are at the end, also when the slowest come first.
+        for order in (1, -1):
+            self.app.table.sort_by("ping")
+            texts = [self.app.table.set(mac, "ping") for mac in self.get_rows()]
+            numbers = [0 if text == "<1 ms" else int(text.split()[0]) for text in texts if text]
+            with self.subTest(order):
+                self.assertEqual(numbers, sorted(numbers, reverse=order < 0))
+                self.assertEqual(texts[len(numbers):], [""] * 2)
+        # The next pings take the place of these, and when they fail, these stay.
+        self.worker.results.append(("pings", None, OSError("no adapter")))
+        self.tick()
+        self.assertEqual(self.app.table.set(PI, "ping"), "2 ms")
+        self.worker.results.append(("pings", {"192.168.1.1": 1}, None))
+        self.tick()
+        self.assertEqual([self.app.table.set(mac, "ping") for mac in (ROUTER, PI)], ["1 ms", ""])
+
+    def test_no_pings_on_the_network_of_somebody_else(self):
+        self.app.ping = ping_demo
+        others = {CONNECTION.mac: ["192.168.1.10"], "00:00:5e:00:53:01": ["192.168.1.1"], "00:00:5e:00:53:02": ["192.168.1.2"]}
+        for found in (others, None):
+            self.scan(found, answer=False)
+            self.assertEqual(self.worker.jobs, [])
+
+    def test_devices_with_nothing_in_a_column_come_last(self):
+        without = {mac for mac in self.registry.devices if not self.registry.describe(self.registry.devices[mac])["model"]}
+        self.assertTrue(without)
+        for _ in range(2):
+            self.app.table.sort_by("model")
+            self.assertEqual(set(self.get_rows()[-len(without):]), without)
+
     def test_the_latest_comes_first(self):
         def get_key(last):
             return get_sort_key("last", {**dict.fromkeys(COLUMNS, ""), "trust": "New", "last": last})
@@ -816,7 +1174,9 @@ class TestApp(unittest.TestCase):
     def test_the_history_shows_the_newest_first(self):
         self.app.filter_buttons["history"].invoke()
         rows = [self.app.history.item(row, "values") for row in self.app.history.get_children()]
-        self.assertEqual([row[1] for row in rows], ["port opened", "new device", "started"])
+        self.assertEqual([row[1] for row in rows], ["risky port opened", "new device", "started"])
+        # What was worth a warning is red.
+        self.assertEqual(self.app.history.item(self.app.history.get_children()[0], "tags"), (UNTRUSTED,))
         self.app.query.set("telnet")
         rows = self.app.history.get_children()
         self.assertEqual(len(rows), 1)
@@ -830,6 +1190,7 @@ class TestApp(unittest.TestCase):
 
     def test_what_is_known_about_a_device(self):
         self.scan(FOUND)
+        self.answer_check("mappings", MAPPINGS)
         self.registry.devices[CAMERA].earlier = ["192.168.1.53"]
         self.app.choose([CAMERA])
         facts, notes = (text.get("1.0", "end") for text in self.app.texts)
@@ -840,6 +1201,8 @@ class TestApp(unittest.TestCase):
         self.app.choose([DEVICES[6][1]])
         self.assertIn("the router sends TCP port 5001", self.app.texts[1].get("1.0", "end"))
         self.assertEqual(self.registry.mappings, MAPPINGS)
+        self.app.choose([PI])
+        self.assertIn("SSH key\tssh-ed25519 SHA256:", self.app.texts[0].get("1.0", "end"))
 
     def test_a_text_that_is_read_does_not_jump(self):
         self.scan(FOUND)
@@ -900,7 +1263,7 @@ class TestApp(unittest.TestCase):
         self.app.filter_buttons["history"].invoke()
         self.app.copy_list()
         rows = [line.split("\t") for line in copied[-1].split("\n")]
-        self.assertEqual((len(rows), {len(row) for row in rows}, rows[1][1]), (4, {3}, "port opened"))
+        self.assertEqual((len(rows), {len(row) for row in rows}, rows[1][1]), (4, {3}, "risky port opened"))
 
     ############################################################################
     # The settings

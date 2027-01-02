@@ -1,6 +1,7 @@
 """Tests of how devices are identified. What devices answer is made up here, and the web pages come from a server on
 this computer. Run them with `python -m unittest planwatch.test_identify` in the top folder of the repository."""
 
+import base64
 import http.server
 import io
 import ipaddress
@@ -257,6 +258,14 @@ class TestPages(unittest.TestCase):
         self.assertEqual(read_mappings(HOST, said["controls"]),
                          [{"protocol": "TCP", "outside": "5001", "ip": "192.168.1.30", "port": "5001", "text": "DSM"}])
 
+    def test_the_ports_that_the_router_opens(self):
+        connection = Connection(ipaddress.ip_network("127.0.0.0/24"), "127.0.0.9", "", HOST)
+        places = {(HOST, f"http://{HOST}:{self.port}/description.xml"), ("192.168.1.99", "http://192.168.1.99/other.xml")}
+        with mock.patch.object(identify_module, "ask_ssdp", lambda own, kinds: places if "InternetGatewayDevice:1" in kinds[0] else set()):
+            self.assertEqual([mapping["port"] for mapping in identify_module.find_mappings(connection)], ["5001"])
+            # A router that does not say is another thing than one that opens none.
+            self.assertIsNone(identify_module.find_mappings(connection._replace(gateway="192.168.1.1")))
+
     def test_pages_are_read_only_from_the_device_itself(self):
         for address in ("http://192.0.2.1/x.xml", f"https://{HOST}/x.xml", "file:///etc/passwd", f"http://{HOST}:{self.port}/bomb.xml"):
             with self.subTest(address), self.assertRaises(ValueError):
@@ -324,6 +333,39 @@ class TestPorts(unittest.TestCase):
             with mock.patch.object(identify_module, "connect", lambda sock, place: real(sock, (HOST, port))):
                 self.assertEqual(check_port((HOST, 22)), "SSH-2.0-OpenSSH_9.6 [31m")
 
+    def test_what_the_ports_that_can_be_traps_say(self):
+        """Another LAN Watch greets at its traps, and waits for an answer. Telnet talks too, and the rest waits for the other side."""
+        for port, said, found, answered in ((23, identify_module.GREETING, None, identify_module.ANSWER), (23, b"\xff\xfd\x18login:", "", b""),
+                                            (21, b"220 (vsFTPd 3.0.3)\r\n", "220 (vsFTPd 3.0.3)", b""), (21, identify_module.GREETING, None, identify_module.ANSWER)):
+            heard = []
+            with socket.create_server((HOST, 0)) as server:
+                place, real = server.getsockname(), identify_module.connect
+
+                def answer(said=said, heard=heard):
+                    link, _ = server.accept()
+                    with link:
+                        link.sendall(said)
+                        heard.append(link.recv(100))
+
+                worker = threading.Thread(target=answer, daemon=True)
+                worker.start()
+                with self.subTest(said), mock.patch.object(identify_module, "connect", lambda sock, _: real(sock, place)):
+                    self.assertEqual(check_port((HOST, port)), found)
+                    worker.join(5)
+                    self.assertEqual(heard, [answered])
+
+    def test_the_key_of_a_computer_with_ssh(self):
+        """The first key was made for this test, and its fingerprint is the one that ssh-keygen shows."""
+        def ask(*lines):
+            with mock.patch.object(identify_module, "run", lambda *command: "\r\n".join(lines)):
+                return identify_module.ask_ssh_key("192.168.1.31")
+
+        curve = "192.168.1.31 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPeFLJNC6lI5TwLuOqKna8XRREQaum4er40NSS5Y8z0X"
+        rsa, new = "192.168.1.31 ssh-rsa AAAA", "192.168.1.31 ssh-new AAAA"
+        self.assertEqual(ask("# 192.168.1.31:22 SSH-2.0-OpenSSH_9.2", rsa, curve), "ssh-ed25519 SHA256:pkBIoRoHqcj79cpSs/8g48ZdIqRMLWl9n73LoIgbNFo")
+        self.assertRegex(ask(rsa, new), r"^ssh-rsa SHA256:\S{43}$")
+        self.assertEqual([ask(new), ask()], ["", ""])
+
     def test_the_names_that_the_router_has(self):
         ips = [f"192.168.1.{number}" for number in range(20, 26)]
         names = ("Galaxy-S24.lan", "printer.fritz.box", "192.168.1.22", "23.1.168.192.in-addr.arpa", "nas.example.org", "")
@@ -373,22 +415,21 @@ class TestIdentify(unittest.TestCase):
             "ask_dns": lambda own, servers, ips: {"192.168.1.20": " ".join(sorted(servers))},
             "check_port": lambda place: {("192.168.1.20", 22): "SSH-2.0", ("192.168.1.21", 80): "", ("192.168.1.21", 53): "",
                                          ("192.168.1.1", 23): None}[place],
+            "ask_ssh_key": lambda ip: {"192.168.1.20": "ssh-ed25519 SHA256:abc"}[ip],
             "read_web_page": lambda place: "Home Assistant",
-            "read_description": lambda place: {"friendlyName": "Archer", "manufacturer": "TP-Link", "modelName": "AX55", "types": ["t"],
-                                               "controls": [("kind", "control")]},
-            "read_mappings": lambda ip, controls: [ip, controls],
+            "read_description": lambda place: {"friendlyName": "Archer", "manufacturer": "TP-Link", "modelName": "AX55", "types": ["t"]},
         }
         with mock.patch.multiple(identify_module, **{**answers, **changes}), mock.patch.object(socket, "gethostname", lambda: "MYPC"):
             return identify(self.CONNECTION, self.DEVICES, checked)
 
     def test_everything_is_put_together(self):
-        facts, mappings = self.identify(list(self.DEVICES))
+        facts = self.identify(list(self.DEVICES))
         self.assertEqual(list(facts), list(self.DEVICES))
         self.assertEqual(facts["b8:27:eb:00:00:14"], {
             # The router and the device with a DNS server of its own were asked for names.
             "names": {"mDNS": "raspberrypi", "DNS": "192.168.1.1 192.168.1.21"}, "make": "", "model": "", "system": "",
             "services": ["_workstation._tcp"], "types": [], "ports": {"22": "SSH-2.0", "53": "", "80": ""}, "page": "Home Assistant",
-            "silent": False, "outside": False})
+            "key": "ssh-ed25519 SHA256:abc", "silent": False, "outside": False})
         # Nothing can be asked outside the range.
         outside = facts["20:e5:2a:00:00:01"]
         self.assertEqual((outside["outside"], outside["ports"], outside["silent"], outside["names"]), (True, None, False, {}))
@@ -397,25 +438,24 @@ class TestIdentify(unittest.TestCase):
         self.assertEqual(facts["3c:84:6a:00:00:01"]["model"], "AX55")
         # This computer knows its own name, and the one with a number of a program does not count.
         self.assertEqual(facts["04:7c:16:00:00:0c"]["names"], {"system": "MYPC", "LLMNR": "desktop-anna", "NetBIOS": "DESKTOP-ANNA"})
-        self.assertEqual(mappings, ["192.168.1.1", [("kind", "control")]])
 
     def test_without_the_ports_of_some_or_of_all(self):
-        facts, _ = self.identify([])
+        facts = self.identify([])
         self.assertEqual({(what["ports"], what["silent"]) for what in facts.values()}, {(None, False)})
-        facts, _ = self.identify(["3c:84:6a:00:00:01"])
+        facts = self.identify(["3c:84:6a:00:00:01"])
         self.assertEqual([(what["ports"], what["silent"]) for what in facts.values()], [(None, False), ({}, False), (None, False), (None, False)])
 
     def test_what_shows_that_it_is_an_android(self):
         for host, services, system in (("Android_TQ4B7ZKM", {}, "Android"), ("Android-3", {}, "Android"), ("Androids", {}, ""),
                                        ("", {"_nearbypresence._tcp": ("nearby", {})}, "Android")):
-            facts, _ = self.identify([], ask_mdns=lambda own, ips, said={"host": host, "services": services}: {"192.168.1.20": said})
+            facts = self.identify([], ask_mdns=lambda own, ips, said={"host": host, "services": services}: {"192.168.1.20": said})
             with self.subTest(host):
                 found = facts["b8:27:eb:00:00:14"]
                 self.assertEqual((found["system"], found["names"].get("host")), (system, "Androids" if host == "Androids" else None))
 
     def test_a_gadget_of_tuya(self):
         for ports, make in (((6668,), "Tuya"), ((6668, 22), ""), ((80,), "")):
-            facts, _ = self.identify(["b8:27:eb:00:00:14"], check_port=lambda place, ports=ports: {port: "" for port in ports}[place[1]])
+            facts = self.identify(["b8:27:eb:00:00:14"], check_port=lambda place, ports=ports: {port: "" for port in ports}[place[1]])
             with self.subTest(ports):
                 self.assertEqual(facts["b8:27:eb:00:00:14"]["make"], make)
 

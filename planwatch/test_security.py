@@ -4,14 +4,14 @@ top folder of the repository."""
 import unittest
 
 from planwatch.devices import NEW, TRUSTED, UNTRUSTED, Device
-from planwatch.security import HINT, INFO, PORTS, WARNING, describe_port, get_notes, summarize
+from planwatch.security import ACCEPT, HINT, INFO, PORTS, WARNING, describe_mapping, describe_port, get_notes, summarize
 
 MAPPING = {"protocol": "TCP", "outside": "5001", "ip": "192.168.1.30", "port": "5001", "text": "DSM"}
 
 
-def make_notes(trust=TRUSTED, ports=None, maker="Maker", private=False, mappings=None, earlier="", outside=False):
-    device = Device("d8:3a:dd:00:00:01", trust, ips=["192.168.1.30"], facts={"ports": ports, "outside": outside})
-    return get_notes(device, maker, private, mappings, earlier)
+def make_notes(trust=TRUSTED, ports=None, maker="Maker", private=False, mappings=None, earlier="", outside=False, alarms=(), remarks=()):
+    device = Device("d8:3a:dd:00:00:01", trust, ips=["192.168.1.30"], facts={"ports": ports, "outside": outside}, alarms=dict(alarms))
+    return get_notes(device, maker, private, mappings, earlier, remarks)
 
 
 class TestNotes(unittest.TestCase):
@@ -21,6 +21,15 @@ class TestNotes(unittest.TestCase):
         self.assertIn("the router sends TCP port 5001 to its port 5001 (DSM)", notes[0][2])
         self.assertTrue(notes[1][2].endswith("turn it off (login:)"))
         self.assertEqual(summarize(notes, {"80": ""}), "\u26a0 open to the internet, Telnet")
+
+    def test_what_happened_is_at_the_top(self):
+        alarms = {"Telnet: port 23": f"12:41: It opened a port. {describe_port(23)}", "open to the internet": f"12:50: {describe_mapping(MAPPING)}. Look",
+                  "touched a trap": "12:55: It did"}
+        notes = make_notes(ports={"23": "", "445": "", "80": ""}, mappings=[MAPPING], alarms=alarms, remarks=["All is well"])
+        # What a warning says already is not there again.
+        self.assertEqual([text for _, _, text in notes], [*alarms.values(), ACCEPT, describe_port(445), describe_port(80), "All is well"])
+        self.assertEqual([level for level, _, _ in notes], [WARNING] * 3 + [HINT] * 2 + [INFO] * 2)
+        self.assertEqual(summarize(notes, {"80": ""}), "\u26a0 Telnet, open to the internet, touched a trap")
 
     def test_the_port_of_another_device_is_no_matter(self):
         self.assertEqual(len(make_notes(ports={"80": ""}, mappings=[{**MAPPING, "ip": "192.168.1.3"}])), 1)

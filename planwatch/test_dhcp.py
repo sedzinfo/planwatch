@@ -1,14 +1,17 @@
-"""Tests of what devices say when they join, with made-up packets on this computer only. Run them with
-`python -m unittest planwatch.test_dhcp` in the top folder of the repository."""
+"""Tests of what devices say when they join, and of who answers them, with made-up packets on this computer only. Run them
+with `python -m unittest planwatch.test_dhcp` in the top folder of the repository."""
 
+import ipaddress
 import random
 import socket
+import threading
 import time
 import unittest
 from unittest import mock
 
 from planwatch import dhcp
-from planwatch.dhcp import Listener, read_request
+from planwatch.dhcp import Listener, Server, find_servers, read_offer, read_request
+from planwatch.network import Connection
 
 MAC = "7e:52:c4:9d:08:36"
 HOST = "127.0.0.1"
@@ -18,6 +21,80 @@ def make_request(name=b"", kind=b"", mac=MAC, start=b"\1\1\6", before=b""):
     """Returns the question of a device for an IP address, with its name and the kind of its system."""
     options = b"\x35\1\3" + before + b"".join(bytes([number, len(text)]) + text for number, text in ((60, kind), (12, name)) if text)
     return (start + bytes(25) + bytes.fromhex(mac.replace(":", ""))).ljust(236, b"\0") + b"\x63\x82\x53\x63" + options + b"\xff" + bytes(20)
+
+
+def make_offer(number, router=b"", names=b"", start=b"\2\1\6"):
+    """Returns the answer of a server to the question with a number."""
+    options = b"\x35\1\2" + b"".join(bytes([kind, len(value)]) + value for kind, value in ((3, router), (6, names)) if value)
+    return (start + b"\0" + number).ljust(236, b"\0") + b"\x63\x82\x53\x63" + options + b"\xff"
+
+
+class TestServers(unittest.TestCase):
+    """The servers and the question are at free ports of this computer, where nothing of the network arrives."""
+
+    OTHER = "127.0.0.2"
+
+    def setUp(self):
+        self.socks = []
+        # The server at the second address answers from the port of the first.
+        for host, port in ((HOST, 0), (self.OTHER, 0), (HOST, 0)):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind((host, port))
+            self.addCleanup(sock.close)
+            self.socks.append(sock)
+        self.socks.pop().close()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.bind((HOST, 0))
+            asking = sock.getsockname()[1]
+        for name, value in (("PORT", self.socks[0].getsockname()[1]), ("ASKING", asking), ("EVERYBODY", HOST), ("WINDOWS", True),
+                            ("ANSWER_TIME", 0.2)):
+            patch = mock.patch.object(dhcp, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.asked = []
+
+    def find(self, *offers):
+        """Returns the servers that are found when they answer so: pairs of a server and what makes its packet."""
+        def answer():
+            while True:
+                try:
+                    packet, place = self.socks[0].recvfrom(2000)
+                except OSError:
+                    return
+                self.asked.append(packet)
+                for server, make in offers:
+                    self.socks[server].sendto(make(packet[4:8]), place)
+
+        threading.Thread(target=answer, daemon=True).start()
+        return find_servers(Connection(ipaddress.ip_network("127.0.0.0/24"), HOST, MAC, HOST))
+
+    def test_who_answers(self):
+        router, names = socket.inet_aton("192.168.1.1"), socket.inet_aton("192.0.2.1") + socket.inet_aton("192.0.2.2")
+        found = self.find((0, lambda number: make_offer(number, router, names)), (1, make_offer))
+        self.assertEqual(found, [Server(HOST, "192.168.1.1", ("192.0.2.1", "192.0.2.2")), Server(self.OTHER)])
+        # It asked twice, as devices do: with its own MAC address, for an answer to everybody, and in a packet of the usual size.
+        self.assertEqual((len(self.asked), {len(packet) for packet in self.asked}), (2, {300}))
+        self.assertEqual((read_request(self.asked[0])[0], self.asked[0][10:12], self.asked[0][240:243]), (MAC, b"\x80\0", b"\x35\1\1"))
+
+    def test_answers_that_do_not_count(self):
+        self.assertEqual(self.find((0, lambda number: b"x"), (0, lambda number: make_offer(b"abcd")), (0, lambda number: make_offer(number, start=b"\1\1\6")),
+                                   (1, lambda number: make_offer(number, b"abc"))), [Server(self.OTHER)])
+        with mock.patch.object(dhcp, "MOST_SERVERS", 0):
+            self.assertEqual(find_servers(Connection(ipaddress.ip_network("127.0.0.0/24"), HOST, MAC, HOST)), [])
+
+    def test_a_computer_that_may_not_ask(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            # Nobody has this address, which is for examples.
+            self.assertIsNone(find_servers(Connection(ipaddress.ip_network("192.0.2.0/24"), "192.0.2.7", MAC, "")), sock)
+
+    def test_no_offer_breaks_it(self):
+        luck, good = random.Random(1), make_offer(b"abcd", bytes(4), bytes(8))
+        self.assertEqual(read_offer(good, b"abcd"), ("0.0.0.0", ("0.0.0.0", "0.0.0.0")))
+        for _ in range(3000):
+            packet = bytearray(good)
+            for _ in range(luck.randint(1, 4)):
+                packet[luck.randrange(240, len(packet))] = luck.randrange(256)
+            read_offer(bytes(packet), b"abcd")
 
 
 class TestRequests(unittest.TestCase):

@@ -7,6 +7,7 @@ import unittest
 from unittest import mock
 
 from planwatch import wifi
+from planwatch.alarms import MINE, SEEN, STRANGE
 from planwatch.security import HINT, INFO, WARNING
 from planwatch.wifi import (
     AccessPoint, Adapter, Announcement, Available, Look, WifiProblem, count_neighbors, describe_security, find_span, get_band,
@@ -390,6 +391,18 @@ class TestMeaning(unittest.TestCase):
         # Hidden networks have no name in common.
         hidden = [ROUTER._replace(name="", security=()), sister._replace(name="")]
         self.assertEqual(get_wifi_notes(hidden[0], hidden, set())[0][1], "no password")
+
+    def test_what_is_known_about_an_access_point(self):
+        other = ROUTER._replace(mac="a0:20:a6:71:0c:3e", signal=71)
+        for changes, known, levels, short in (
+                ({}, SEEN, [HINT, INFO], ""), ({}, STRANGE, [WARNING, INFO], "imitation?"), ({}, MINE, [INFO], ""),
+                # When it is yours, it still has no password.
+                ({"security": ()}, STRANGE, [WARNING], "imitation?"), ({"security": ()}, MINE, [WARNING], "no password")):
+            point = other._replace(**changes)
+            notes = get_wifi_notes(point, [ROUTER, point], {ROUTER.mac}, known)
+            with self.subTest(changes, known=known):
+                self.assertEqual(([level for level, _, _ in notes], notes[0][1]), (levels, short))
+                self.assertEqual("It's mine" in notes[0][2], known == STRANGE)
 
     def test_neighbors_on_the_channel(self):
         points = [ROUTER, ROUTER._replace(mac="3e:84:6a:5e:10:02"), ROUTER._replace(mac="a0:20:a6:71:0c:3e"),

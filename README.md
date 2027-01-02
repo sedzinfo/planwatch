@@ -5,9 +5,10 @@
 ## What it does
 
 LAN Watch is a window that shows the devices on your home network, and warns when a new one joins. You
-decide which devices you trust. It also shows the Wi-Fi networks in reach, and how well they are
-protected. It is written in Python with tkinter and needs nothing else. On Windows it also comes as one
-executable that runs without Python.
+decide which devices you trust. It also warns when one of those does something risky, and when somebody
+imitates your Wi-Fi or leads your devices to false pages. And it shows the Wi-Fi networks in reach, and how
+well they are protected. It is written in Python with tkinter and needs nothing else. On Windows it also
+comes as one executable that runs without Python.
 
 For each device it shows:
 
@@ -20,6 +21,7 @@ For each device it shows:
 | Make and model | The device itself, if it tells: many TVs, printers, speakers and routers do. Some phones tell at least their system, such as Android 14 |
 | Type | A guess from the above, such as camera, printer, phone or computer |
 | Security | Its open ports and what they mean, and the ports that the router opens to the internet for it |
+| Ping | How long it takes to answer, measured [at each look](#how-fast-they-answer) |
 | First and last seen | The looks at the network |
 
 It works on Windows and Linux.
@@ -29,6 +31,13 @@ It works on Windows and Linux.
 - **Warnings**: a window comes up when a new device joins, with what is known about it and the buttons
   Trust and Don't trust. In the table the device is red until you trust it, and it warns again each time
   it comes back after 10 minutes or more.
+- **Devices that you trust**: a warning when one of them opens a risky port, can be reached from the internet, or
+  seems to be another device that copied its MAC address.
+- **Trap ports**: ports of this computer where nothing is. A hacked device or an intruder that looks for victims
+  connects to them, and you get a warning.
+- **Imitations of your Wi-Fi**: a warning when a new access point has the name of your Wi-Fi.
+- **False addresses**: a warning when a second device gives out IP addresses, or when a name server leads to false
+  pages.
 - **Intervals**: it looks at the network every minute, every 5, 10 or 30 minutes, every hour, or only
   when you ask.
 - **Log file**: if you want, every event goes to a CSV file as well, in a place that you choose.
@@ -43,6 +52,7 @@ It works on Windows and Linux.
   router to read what goes through it.
 - **Other networks**: on a laptop, it does not watch the network of somebody else, unless you ask.
 - **History**: what happened and when.
+- **Ping**: how fast each device answers, to find a slow connection.
 - **Beside the clock**: on Windows it keeps watching when you close the window. Its icon has a red dot
   while a device is there that you do not trust.
 
@@ -117,19 +127,87 @@ which device it is.
 A computer with a cable and Wi-Fi has two network cards, and so two lines in the table.
 
 If Windows or your antivirus asks whether LAN Watch may use the network, allow it, also on public networks, as
-Windows counts many home networks as public. Without that, some names are missing. The app listens only while it
-is on your own network.
+Windows counts many home networks as public. Without that, some names are missing, nobody reaches the trap ports, and
+the app does not hear who gives out IP addresses. It listens only while it is on your own network.
 
 ### How often it looks
 
 Choose it in the menu at the top right. Every minute is the usual interval, and the best one for a
 warning: with longer intervals, a device that comes for a few minutes can be missed. A look is cheap: it
-sends a few tiny packets to each address of the network. Look now, or F5, looks at once. Both hold for the
-Wi-Fi networks too, while their tab shows.
+sends a few tiny packets to each address of the network, and up to three pings to each device. Look now, or F5,
+looks at once. Both hold for the Wi-Fi networks too, while their tab shows.
 
-What a device is, and its open ports, are found out when the app starts, when the device is new or has a new
-address, and then every 6 hours. Check now does it again at once. The ports are not checked when the switch
-Check open ports is off.
+What a device is, and its open ports, are found out when the app starts, when the device is new, has a new address or
+comes back after 10 minutes or more, and then every 6 hours. Check now does it again at once. The ports are not
+checked when the switch Check open ports is off.
+
+### The warnings
+
+A warning is about a new device, or about something that happened. Then the device is red, also when you trust it. Read
+what the warning says:
+
+- If you know why it happened, or all is well, press **Trust**. The warning goes away, and the same thing is no reason
+  for another one.
+- If not, press **Don't trust**, and [keep the device out](#to-keep-a-device-out).
+
+These are the things that can happen, with their names in the history and in the log file:
+
+| Event | What happened | What it can mean |
+|---|---|---|
+| `risky port opened` | A device opened a port that was closed before, such as Telnet, file sharing or remote control | Somebody turned it on, or the device was hacked |
+| `opened to the internet` | The router opened a port for a device, so everybody on the internet can connect to it. Mostly the device asked for that (UPnP) | Some games, network drives and programs for file sharing do that. If you don't need it, turn off UPnP in the router |
+| `trap touched` | A device connected to a [trap port](#trap-ports) | It is hacked or belongs to an intruder, or a program on it checks the network |
+| `device changed` | A device has the MAC address of one that you trust, but gives another name or system, or another SSH key | It has a new name or was set up again, or another device copied the MAC address |
+| `second DHCP server` | Not only the router gives out IP addresses | Often it is an old router that somebody plugged in. It can also lead what your devices send through itself |
+| `DHCP changed` | The router tells the devices to use another router or another name server (DNS) | You or your internet provider changed it, or somebody got into the router |
+| `false address` | A name server gave a false address for a well-known site | A filter does that too, as for children. If you have none, don't sign in anywhere before you know why |
+| `new access point` | An access point that was not there before has the name of your Wi-Fi | You have a new router or repeater, or it is an [imitation](#the-wi-fi-networks-in-reach) |
+| `router changed` | The router has another MAC address | You have a new router: then press It's mine. Or another device poses as the router, and the warning comes again each time that it does |
+
+### How fast they answer
+
+The column Ping shows how many milliseconds (ms) a device takes to answer, the fastest of three tries at each look.
+Click on its heading twice, and the slowest devices are at the top.
+
+- With a cable, less than 1 ms is usual, and with Wi-Fi a few ms.
+- A higher number mostly means a weak Wi-Fi signal, a device that sleeps to save power, or something on the way, such as
+  a repeater or a powerline adapter.
+- Empty means that the device does not answer pings, like many computers with Windows. That is no bad sign. The line of
+  this computer is always empty.
+
+A slow device is no sign that somebody listens in, as a device that poses as the router passes things on so quickly that
+the times hardly change. Look for the warnings `router changed`, `second DHCP server`, `false address` and
+`new access point` instead.
+
+### More checks
+
+The app does these checks beside the looks at the network. Those in the menu More checks, at the bottom of the window,
+can be turned off there.
+
+| Check | How often |
+|---|---|
+| The ports that the router opens to the internet | Every 10 minutes, if the router tells it (UPnP) |
+| Trap ports on this computer | All the time |
+| Imitations of your Wi-Fi | Every 10 minutes, once you opened the tab Wi-Fi for the first time |
+| False addresses (DHCP and DNS) | Every hour: who gives out IP addresses, and whether the name servers give the right addresses of five well-known sites. This one [needs the internet](#your-data) |
+
+What they found to be all right is in the notes about the router and about this computer.
+
+### Trap ports
+
+The ports 21, 23, 2323 and 5555 of this computer are traps: FTP, Telnet and the remote control of Android. Nothing is
+behind them, so nobody has a reason to connect. A hacked gadget does it all the same, as it tries the ports of one
+device after the other, and so does an intruder. A port that a program of this computer uses stays with that program.
+
+- To try it, open `http://192.168.1.10:5555` in the browser of your phone, with the IP address of this computer, and
+  look for the warning about the phone. If none comes, the firewall of this computer
+  [is in between](#the-firewall).
+- Some antivirus programs and routers check the network, and touch the ports too. When you know the device, press
+  Trust: then it may.
+- LAN Watch on another computer checks the ports of all devices, but that is no reason for a warning. It has to be
+  this version or a newer one.
+- On Linux only root may open the ports 21 and 23, so only the other two are traps.
+- A scan that breaks off each connection before it is complete is not noticed.
 
 ### Devices without a name
 
@@ -149,8 +227,11 @@ again every 5 minutes, and when they come back. You can find out more:
 
 Then write a name in the field Your name for it. It stays, also when the device says another one.
 
-If no device ever tells its name when it joins, the firewall is probably in between. Add LanWatch.exe under Windows
-Security > Firewall & network protection > Allow an app through firewall, for private and public networks.
+### The firewall
+
+If no device ever tells its name when it joins, and nobody can touch the trap ports, the firewall of this computer is
+probably in between. Add LanWatch.exe under Windows Security > Firewall & network protection > Allow an app through
+firewall, for private and public networks.
 
 ### The Wi-Fi networks in reach
 
@@ -160,7 +241,7 @@ one at 5 GHz, with the same name.
 
 | Column | What it tells |
 |---|---|
-| Known | `connected`: this computer uses it. `yours`: it belongs to a device on your network that you trust, such as the router. `saved`: this computer has its password |
+| Known | `connected`: this computer uses it. `yours`: it belongs to a device on your network that you trust, such as the router, or you said that it is yours. `saved`: this computer has its password |
 | Security | WPA3 is the best protection, and WPA2 is good with a long password. What is risky is red: no password, only the old WEP or WPA, or a network that may be an imitation |
 | Signal, Band, Channel, Standard | How well it reaches you, and how it sends. Your own network is slower when many others are on its channel |
 | MAC address, Manufacturer, Make and model | The access point itself, as far as it tells |
@@ -185,10 +266,15 @@ An imitation has the name of a network that you know, so that your devices join 
 warning when a network has no password and others with its name have one. There is a hint when a network has the
 name of your Wi-Fi but the app does not see it on your network, which can also be a repeater of yours.
 
+When you open the tab for the first time, the app remembers the access points with the name of your Wi-Fi. From then
+on it looks for new ones every 10 minutes, also while another tab shows. When one comes, a window asks whether it is
+yours. Press It's mine if you have a new router, repeater or access point. The same button is below the table.
+
 Windows 11 shows Wi-Fi networks only to apps that may use the location, as the networks around you tell where
 you are. If the tab says so, turn on Location services and Let desktop apps access your location, in Settings >
-Privacy & security > Location. The app does not use the location itself. It looks only while the tab shows, and
-Windows can show its location sign beside the clock then.
+Privacy & security > Location. The app does not use the location itself. Windows can show its location sign beside the
+clock each time that the app looks. To have it look only while the tab shows, turn off Imitations of your Wi-Fi in the
+menu More checks.
 
 On Linux it needs NetworkManager, which most desktops have. That does not tell the standard, the model, WPS and
 the number of devices. Only version 1.46 and newer tell how wide the channel of a network is, and not at 6 GHz.
@@ -216,9 +302,9 @@ Turn on the switch Log file, and choose where to keep the file. Each event is a 
 | Column | What it holds |
 |---|---|
 | `time` | When it happened, such as 2027-01-01 12:41:03 |
-| `event` | `new device`, `online`, `offline`, `trusted`, `not trusted`, `port opened`, `router changed`, `no network`, `forgotten`, `started`, `stopped`, `error`, `log started` or `log ended` |
+| `event` | One of [the warnings](#the-warnings), or `new device`, `online`, `offline`, `trusted`, `not trusted`, `port opened`, `no network`, `forgotten`, `started`, `stopped`, `error`, `log started` or `log ended` |
 | `name`, `ip`, `mac`, `manufacturer`, `model`, `type`, `trust` | The device, as it was then. Empty when the event is not about a device |
-| `note` | More about the event, such as which port opened |
+| `note` | More about the event, such as which port opened, or the text of the warning |
 
 The file grows until you turn the log off or choose another file. It opens in Excel. While Excel has it open,
 the app can't write to it, so the rows wait until Excel closes it. In R, this reads it:
@@ -242,26 +328,37 @@ in the taskbar, and closing its window ends it.
 - It sees only the network that the computer is on, not the guest network of the router.
 - A device whose address is outside the range of the network shows only if it has one of the usual addresses of
   routers, such as 192.168.1.1. An old router that serves as an access point is often like that.
-- A device can copy the MAC address of one that you trust. Then it looks like that one.
+- A device can copy the MAC address of one that you trust. The app notices it only when its name, its system or its SSH
+  key is another one.
+- It does not notice an imitation of your Wi-Fi that copies the MAC address and the kind of password too.
+- It can't see what the devices send to each other or to the internet.
+- It notices a device that poses as the router only when it does so towards this computer, not when it fools only
+  another device.
 - A type is a guess, and the names are what the devices say themselves. Some [say none](#devices-without-a-name).
 - It tells which ports are open, not whether the device behind them is safe.
 - It watches only while the computer is on.
 
 ### Your data
 
-The app sends nothing about your network to the internet. It asks only the devices on your own network. To the
-Wi-Fi networks, and to what devices tell the router when they join, it only listens. It downloads the lists of
-makers from the [IEEE](https://standards-oui.ieee.org/), once a month at most.
+The app sends nothing about your network to the internet. To the Wi-Fi networks, and to what devices tell the router
+when they join, it only listens. It uses the internet for two things:
 
-The list of devices, the history and the lists of makers are in `%LOCALAPPDATA%\planwatch` on Windows and
-in `~/.config/planwatch` on Linux. To remove the app, turn off the start after a login, quit it, and delete
-this folder and the executable, or run `pip uninstall planwatch`.
+- It downloads the lists of makers from the [IEEE](https://standards-oui.ieee.org/), once a month at most.
+- Every hour it checks whether the name servers give the right addresses of five sites: accounts.google.com,
+  login.live.com, www.amazon.com, www.paypal.com and stun.l.google.com. It connects to them as a browser does, to see
+  whether they can prove who they are, and opens no page. Only when one can't, it asks Cloudflare (1.1.1.1) or Google
+  (8.8.8.8) for the right address. To stop this, turn off False addresses in the menu More checks.
+
+The list of devices is in `%LOCALAPPDATA%\planwatch` on Windows and in `~/.config/planwatch` on Linux, with the
+history, the lists of makers and what the checks compare with: what the devices said about themselves, the access
+points with the name of your Wi-Fi, and who gives out the IP addresses. To remove the app, turn off the start after a
+login, quit it, and delete this folder and the executable, or run `pip uninstall planwatch`.
 
 At its very first start the app takes over the devices that
 [lan_watch.py](https://github.com/sedzinfo/shell_scripts#lan_watchpy) trusts, the script that it grew out of.
 
 Use it only on your own network, or where you may: it connects to the ports of every device on it, which
-others can take for an attack.
+others can take for an attack. The trap ports of somebody else would notice it.
 
 ## Windows executable
 
@@ -322,7 +419,7 @@ The devices and networks in these pictures are made up. The pictures follow your
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/window-dark.png">
-  <img src="screenshots/window-light.png" alt="The window: a table of twelve devices with their names, addresses, makers, models, types and security, two of them new and a camera that is not trusted. Below it is what is known about the camera, with a warning about its Telnet port" width="100%">
+  <img src="screenshots/window-light.png" alt="The window: a table of twelve devices with their names, addresses, makers, models, types, security and ping times, two of them new and a camera that is not trusted. Below it is what is known about the camera, with a warning about its Telnet port" width="100%">
 </picture>
 
 <picture>
@@ -339,6 +436,10 @@ The devices and networks in these pictures are made up. The pictures follow your
   <source media="(prefers-color-scheme: dark)" srcset="screenshots/warning-dark.png">
   <img src="screenshots/warning-light.png" alt="The warning about a new device, with its name, type and addresses, and the buttons Show, Don't trust and Trust" width="45%">
 </picture>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/trap-dark.png">
+  <img src="screenshots/trap-light.png" alt="The warning about a device that you trust: a Raspberry Pi that connected to the trap ports of this computer, with the buttons Show, Don't trust and Trust" width="45%">
+</picture>
 
 ## Development
 
@@ -347,7 +448,12 @@ The package [planwatch](planwatch) has these parts:
 - [app.py](planwatch/app.py): the window and the warnings;
 - [network.py](planwatch/network.py): finds the network of this computer and the devices on it;
 - [identify.py](planwatch/identify.py): finds out what a device is;
-- [dhcp.py](planwatch/dhcp.py): hears the name that a device tells when it joins;
+- [dhcp.py](planwatch/dhcp.py): hears the name that a device tells when it joins, and asks who gives out the IP
+  addresses;
+- [names.py](planwatch/names.py): checks whether the name servers tell the truth;
+- [trap.py](planwatch/trap.py): the trap ports;
+- [ping.py](planwatch/ping.py): measures how fast the devices answer;
+- [alarms.py](planwatch/alarms.py): what the checks found, and what of it is worth a warning;
 - [security.py](planwatch/security.py): the ports that are checked, and what they mean;
 - [wifi.py](planwatch/wifi.py): finds the Wi-Fi networks in reach, and what matters about them for security;
 - [wifi_tab.py](planwatch/wifi_tab.py): the tab that shows them;
@@ -355,7 +461,7 @@ The package [planwatch](planwatch) has these parts:
 - [picture.py](planwatch/picture.py): draws its lines with smooth edges, which Tk can't;
 - [table.py](planwatch/table.py): what the tables of the devices and of the Wi-Fi networks share;
 - [devices.py](planwatch/devices.py): the list of devices, its file, the history and the log file. What is
-  new, online or back after a while is decided here;
+  new, online, back after a while or another device than before is decided here;
 - [worker.py](planwatch/worker.py): the threads for what takes time, so that the window never stops for it;
 - [tray.py](planwatch/tray.py): the icon beside the clock of Windows;
 - [icon.py](planwatch/icon.py): draws the icon of the app;
@@ -364,9 +470,10 @@ The package [planwatch](planwatch) has these parts:
   test;
 - [helpers.py](planwatch/helpers.py): the small parts that the others share.
 
-Everything that a device or an access point sends can be made up, so [identify.py](planwatch/identify.py),
-[dhcp.py](planwatch/dhcp.py) and [wifi.py](planwatch/wifi.py) trust none of it: texts are cleaned and cut, pages are
-read only from the device that answered, and only their start.
+Everything that a device, a server or an access point sends can be made up, so [identify.py](planwatch/identify.py),
+[dhcp.py](planwatch/dhcp.py), [names.py](planwatch/names.py), [trap.py](planwatch/trap.py) and
+[wifi.py](planwatch/wifi.py) trust none of it: texts are cleaned and cut, lists have an end, pages are read only from
+the device that answered, and only their start.
 
 Run the tests in the top folder. They use neither your network nor your list of devices, and no window
 shows:

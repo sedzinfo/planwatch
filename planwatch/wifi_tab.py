@@ -5,6 +5,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
+from planwatch.alarms import MINE, STRANGE, take_points
 from planwatch.devices import TRUSTED, UNTRUSTED
 from planwatch.helpers import join_model
 from planwatch.identify import is_private
@@ -30,13 +31,16 @@ WIFI_COLUMNS = {
 STATES = ("connected", "yours", "saved", "")
 # How the networks can show, and the texts of the buttons for that.
 VIEWS = {"table": "Table", "graph": "Graph"}
+# The seconds between two looks for imitations of your Wi-Fi, while the tab does not show.
+WATCH = 600
 
 
 class WifiTab:
     """The table and the graph of the networks, and a message in their place when there are none.
 
-    It looks only while it shows, as often as the app looks for devices. While an adapter listens on the other channels
-    its own network has to wait, and Windows shows each time that an app uses the location.
+    While it shows, it looks as often as the app looks for devices. Otherwise it looks seldom, and only for imitations of your
+    Wi-Fi: while an adapter listens on the other channels its own network has to wait, and Windows shows each time that an
+    app uses the location.
     """
 
     def __init__(self, app, place, look):
@@ -59,7 +63,8 @@ class WifiTab:
         self.last_look = ""
         self.table = Table(place, app, WIFI_COLUMNS, ("signal", True), selectmode="browse")
         self.table.bind("<<TreeviewSelect>>", lambda event: app.show_details())
-        app.add_menu(self.table, (("Copy details", self.copy_chosen), ("Copy MAC address", self.copy_mac)))
+        app.add_menu(self.table, (
+            ("It's mine", self.accept_chosen), ("Copy details", self.copy_chosen), ("Copy MAC address", self.copy_mac)))
         self.graph = WifiGraph(place, app, self)
         self.graph.grid(row=0, column=0, columnspan=2, sticky="nsew")
         self.view = "graph" if app.registry.settings.get("view") == "graph" else "table"
@@ -89,10 +94,21 @@ class WifiTab:
         """Works out when the next look starts: after the interval of the app, or soon when there is a problem."""
         self.next_look = self.last_end + (5 if self.problem else self.app.every or float("inf"))
 
+    def is_watching(self):
+        """Returns whether it looks for imitations of your Wi-Fi: on your network, and when the user did not turn that off."""
+        return bool(self.app.connection) and self.app.home and self.app.is_on("wifi")
+
     def tick(self, now):
-        """Starts a look when it is time, but only while the tab shows."""
+        """Starts a look when it is time."""
         app = self.app
-        if self.looking or now < self.next_look or app.filter != "wifi" or not (app.quiet or app.root.winfo_viewable()):
+        if app.filter == "wifi" and (app.quiet or app.root.winfo_viewable()):
+            due = self.next_look
+        elif app.registry.wifi and self.is_watching():
+            # The first look of all waits for the user to open the tab, as Windows asks then whether the app may use the location.
+            due = self.last_end + WATCH if self.looks > 1 else 0
+        else:
+            return
+        if self.looking or now < due:
             return
         self.looking, self.asked = True, self.chosen
         app.worker.add_apart("wifi", self.look, self.looks > 0, self.chosen)
@@ -113,6 +129,12 @@ class WifiTab:
         self.plan_look()
         if self.looks == 1 and not self.problem:
             self.look_now()
+        self.find_owners()
+        if self.looks > 1 and self.is_watching():
+            # What the system knew before can lack an access point of yours, which would seem to be new later on.
+            strange = take_points(self.app.registry, self.points, self.owners)
+            if strange:
+                self.app.warn_wifi(strange)
 
     ############################################################################
     # The adapters
@@ -172,17 +194,28 @@ class WifiTab:
         return next(filter(None, map(self.app.registry.makers.find, (mac, *sisters))), "") \
             or ("private address" if is_private(mac) else "unknown")
 
+    def find_owners(self):
+        """Finds out which access points belong to a device on the network."""
+        # The addresses of one machine differ only at their ends, as its maker gives it a few in a row.
+        devices = {device.mac[3:14]: device for device in self.app.registry.devices.values()}
+        self.owners = {mac: devices[mac[3:14]] for mac in self.points if mac[3:14] in devices}
+
+    def get_known(self, point):
+        """Returns how an access point with the name of your Wi-Fi is known, one of the states in alarms.py, or an empty text."""
+        return self.app.registry.wifi.get(point.name, {}).get(point.mac, "")
+
     def get_notes(self, point):
         """Returns what about an access point matters for security."""
-        return get_wifi_notes(point, self.points.values(), self.owners)
+        return get_wifi_notes(point, self.points.values(), self.owners, self.get_known(point))
 
     def describe(self, point):
         """Returns the texts of an access point for the columns of the table."""
         owner = self.owners.get(point.mac)
+        own = owner and owner.trust == TRUSTED or self.get_known(point) == MINE
         warnings = [short for level, short, _ in self.get_notes(point) if level == WARNING]
         return {
             "name": point.name or "(hidden)",
-            "state": "yours" if owner and owner.trust == TRUSTED and point.state != "connected" else point.state,
+            "state": "yours" if own and point.state != "connected" else point.state,
             "security": "\u26a0 " + ", ".join(warnings) if warnings else describe_security(point.security),
             "signal": f"{point.signal}%",
             "band": get_band(point.frequency),
@@ -215,9 +248,7 @@ class WifiTab:
 
     def refresh(self):
         """Brings the table and the graph up to date, and the message in their place."""
-        # The addresses of one machine differ only at their ends, as its maker gives it a few in a row.
-        devices = {device.mac[3:14]: device for device in self.app.registry.devices.values()}
-        self.owners = {mac: devices[mac[3:14]] for mac in self.points if mac[3:14] in devices}
+        self.find_owners()
         for mac, owner in self.owners.items():
             # An announcement can tell the model of a device that answers no question.
             if self.points[mac].model and not owner.facts.get("model"):
@@ -284,6 +315,33 @@ class WifiTab:
     def get_chosen(self):
         """Returns the chosen access point, or None."""
         return next((self.points[mac] for mac in self.table.selection() if mac in self.points), None)
+
+    def choose(self, mac):
+        """Chooses an access point, and shows what is known about it."""
+        self.app.query.set("")
+        if self.table.exists(mac):
+            self.table.selection_set(mac)
+            self.table.show_row(mac)
+        self.app.show_details()
+
+    def can_accept(self):
+        """Returns whether there is a doubt about the chosen access point, which the user can take away."""
+        point = self.get_chosen()
+        return bool(point) and point.name in self.app.registry.wifi and self.get_known(point) != MINE \
+            and (point.mac not in self.owners or self.get_known(point) == STRANGE)
+
+    def accept_chosen(self):
+        """Takes in that the chosen access point is one of yours."""
+        if self.can_accept():
+            self.accept([self.get_chosen()])
+
+    def accept(self, points):
+        """Takes in that access points with the name of your Wi-Fi are yours."""
+        for point in points:
+            self.app.registry.wifi[point.name][point.mac] = MINE
+            self.app.registry.record("trusted", note=f"{point.name}  {point.mac}  is an access point of yours")
+        self.app.save()
+        self.app.refresh()
 
     def copy_chosen(self):
         """Copies what is known about the chosen access point."""

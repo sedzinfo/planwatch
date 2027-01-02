@@ -4,12 +4,14 @@ It asks the devices in the ways that home devices answer: mDNS (Apple, Linux, pr
 (routers, TVs, media players), LLMNR (Windows, Linux), NetBIOS (Windows, network drives), the DNS server of the
 router, and connections to a few dozen ports. What they answer can be made up, as anything on the network can
 answer. So nothing here trusts it: texts are cleaned and cut, pages are read only from the device that answered,
-only their start, and for a short time.
+only their start, and for a short time. It also asks the router which ports it opens to the internet.
 
 Nothing leaves the local network, except the download of the makers of network cards from the IEEE.
 """
 
+import base64
 import ctypes
+import hashlib
 import html
 import http.client
 import ipaddress
@@ -25,7 +27,9 @@ from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree
 
 from planwatch.helpers import WINDOWS, clean_text
+from planwatch.network import run
 from planwatch.security import PORTS
+from planwatch.trap import ANSWER, GREETING, TRAPS
 
 # The public lists of the makers of network cards, and how many digits of a MAC address each of them goes by.
 MAKER_LISTS = {
@@ -92,6 +96,10 @@ SEARCH = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:disco
           "ST: {}\r\n\r\n")
 # The question for all names of a computer: the name "*", in the coding of NetBIOS.
 NETBIOS = struct.pack(">6H", 1, 0, 1, 0, 0, 0) + b"\x20CK" + b"A" * 30 + b"\0" + struct.pack(">2H", 0x21, 1)
+# What a router calls itself in UPnP.
+GATEWAYS = ("urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2")
+# The kinds of SSH keys, the best first.
+KEYS = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ssh-rsa")
 # The most that is read of a page, in bytes.
 LARGEST = 256 * 1024
 WINSOCK = ctypes.WinDLL("ws2_32") if WINDOWS else None
@@ -393,9 +401,9 @@ def read_xml(data):
     return root
 
 
-def ask_ssdp(own):
-    """Returns where devices have their UPnP pages, as pairs of an IP address and the address of the page."""
-    questions = [(SEARCH.format(what).encode(), SSDP) for what in ("upnp:rootdevice", "ssdp:all")]
+def ask_ssdp(own, kinds=("upnp:rootdevice", "ssdp:all")):
+    """Returns where devices of some kinds have their UPnP pages, as pairs of an IP address and the address of the page."""
+    questions = [(SEARCH.format(kind).encode(), SSDP) for kind in kinds]
     places = set()
     for packet, ip in ask_all(own, questions, seconds=4):
         place = re.search(rb"^location:\s*(\S+)", packet, re.I | re.M)
@@ -480,6 +488,13 @@ def read_mappings(ip, controls):
     return mappings
 
 
+def find_mappings(connection):
+    """Returns the ports that the router opens to the internet, or None when it does not say."""
+    places = [place for place in ask_ssdp(connection.ip, GATEWAYS) if place[0] == connection.gateway]
+    controls = [control for page in run_together(read_description, places, seconds=12).values() for control in page["controls"]]
+    return read_mappings(connection.gateway, controls) if controls else None
+
+
 ################################################################################
 # LLMNR, NetBIOS and DNS: the names of computers, and those that the router knows
 
@@ -558,19 +573,24 @@ def connect(sock, place):
 def check_port(place):
     """Returns what an open port says by itself, such as the version of SSH, or None for a closed one.
 
-    A port that does not answer is an OSError.
+    A trap port of LAN Watch on another computer counts as closed. A port that does not answer is an OSError.
     """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         try:
             connect(sock, place)
         except ConnectionRefusedError:
             return None
-        if place[1] not in (21, 22):
+        if place[1] not in (22, *TRAPS):
             return ""
         try:
-            return clean_text(sock.recv(200).decode("utf-8", "replace").strip().split("\n")[0])
+            sock.settimeout(3)
+            greeting = sock.recv(200)
+            if greeting == GREETING:
+                sock.sendall(ANSWER)
+                return None
         except OSError:
             return ""
+        return clean_text(greeting.decode("utf-8", "replace").strip().split("\n")[0]) if place[1] in (21, 22) else ""
 
 
 def check_ports(ips):
@@ -581,6 +601,17 @@ def check_ports(ips):
     places = [(ip, port) for ip in ips for port in PORTS]
     answers = run_together(check_port, places, 128, 20)
     return {**answers, **run_together(check_port, [place for place in places if place not in answers], 128, 20)}
+
+
+def ask_ssh_key(ip):
+    """Returns the kind and the fingerprint of the key by which a computer with SSH proves who it is, or an empty text."""
+    answer = run("ssh-keyscan", "-T", "3", "-t", "ed25519,ecdsa,rsa", ip)
+    # 192.168.1.31 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
+    keys = dict(re.findall(r"^[^#\s]\S* (\S+) ([\w+/=]+)", answer, re.M))
+    kind = next((kind for kind in KEYS if kind in keys), "")
+    # The fingerprint as SSH itself shows it.
+    return f"{kind} SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(keys[kind])).digest()).decode().rstrip("=") \
+        if kind else ""
 
 
 def read_web_page(place):
@@ -607,8 +638,7 @@ def identify(connection, devices, checked):
     """Finds out what devices are, from their IP addresses by MAC address.
 
     checked has the MAC addresses of those whose ports it checks. It connects to no port of the others, except for the
-    UPnP pages. Returns what it found by MAC address, and the ports that the router opens to the internet, or None when
-    the router does not say.
+    UPnP pages. Returns what it found by MAC address.
     """
     # What is sent to an address outside the range goes to the router, so nothing can be asked there.
     ips = [ip for addresses in devices.values() for ip in addresses if ipaddress.ip_address(ip) in connection.network]
@@ -629,6 +659,7 @@ def identify(connection, devices, checked):
         ("dns", lambda: ask_dns(own, servers, ips)),
         ("pages", lambda: run_together(read_description, places, seconds=12)),
         ("titles", lambda: run_together(read_web_page, [place for place in open_ports if place[1] in (80, 8080)], seconds=12)),
+        ("keys", lambda: run_together(ask_ssh_key, [ip for ip, port in open_ports if port == 22], seconds=12)),
     ], seconds=15)
     found.update({name: result for (name, _), result in more.items()})
     pages, titles = found.get("pages", {}), found.get("titles", {})
@@ -638,7 +669,7 @@ def identify(connection, devices, checked):
         outside = not set(addresses) & set(ips)
         ports = mac in checked and not outside
         facts = {"names": {}, "make": "", "model": "", "system": "", "services": [], "types": [], "ports": None, "page": "",
-                 "outside": outside,
+                 "key": "", "outside": outside,
                  # Whether no port answers, not even to say that it is closed.
                  "silent": ports and not any(ip in addresses for ip, _ in answers)}
         if mac in connection.cards:
@@ -664,13 +695,12 @@ def identify(connection, devices, checked):
                     str(port): greeting for (place, port), greeting in sorted(open_ports.items()) if place == ip}}
             facts["page"] = facts["page"] or next(
                 (title for (place, _), title in sorted(titles.items()) if place == ip and title), "")
+            facts["key"] = facts["key"] or found.get("keys", {}).get(ip, "")
         if list(facts["ports"] or ()) == ["6668"]:
             # The gadgets that the app Smart Life controls, of many makers, say nothing but have this port.
             facts["make"] = facts["make"] or "Tuya"
         result[mac] = facts
-
-    controls = [control for (place, _), page in pages.items() if place == connection.gateway for control in page["controls"]]
-    return result, read_mappings(connection.gateway, controls) if controls else None
+    return result
 
 
 def guess_kind(facts, maker, private):

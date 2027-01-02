@@ -115,21 +115,27 @@ def count_neighbors(point, points):
     return sum(other.frequency == point.frequency and other.mac[3:14] != point.mac[3:14] for other in points)
 
 
-def get_wifi_notes(point, points, owned):
+def get_wifi_notes(point, points, owned, known=""):
     """Returns what about an access point matters for security, those notes that matter most first.
 
     A note is its level, a few words for the table and the whole text, as in get_notes() in security.py. points are
-    all access points, and owned the MAC addresses of those that belong to a device on your network.
+    all access points, and owned the MAC addresses of those that belong to a device on your network. known is how this one
+    is known, when it has the name of your Wi-Fi: one of the states in alarms.py.
     """
     notes, security = [], point.security
     namesakes = [other for other in points if other.name == point.name and other.mac != point.mac] if point.name else []
-    if not security and any(other.security for other in namesakes):
+    if not security and known != "mine" and any(other.security for other in namesakes):
         notes.append((WARNING, "imitation?", "Others with this name have a password, and this one does not. It can be an "
-                                             "imitation that reads what you send, so don't join it"))
+                                             "imitation that reads what you send, so don't join it"
+                                             + (". If you know that it is yours, press It's mine" if known else "")))
     elif not security:
         notes.append((WARNING, "no password", "It has no password: anybody near can join it, and read what you send "
                                               "without encryption"))
-    elif point.mac not in owned and any(other.mac in owned for other in namesakes):
+    elif known == "strange":
+        notes.append((WARNING, "imitation?", "It has the name of your Wi-Fi, but it was not there before. If it is a new router, "
+                                             "repeater or access point of yours, press It's mine. If not, it can be an imitation "
+                                             "that reads what you send, so don't join it"))
+    elif known != "mine" and point.mac not in owned and any(other.mac in owned for other in namesakes):
         notes.append((HINT, "", "It has the name of your Wi-Fi, but this app does not see it on your network. If it is not a "
                                 "repeater or an access point of yours, it can be an imitation"))
     if "WEP" in security:
