@@ -1,7 +1,6 @@
 """Tests of how devices are identified. What devices answer is made up here, and the web pages come from a server on
 this computer. Run them with `python -m unittest planwatch.test_identify` in the top folder of the repository."""
 
-import base64
 import http.server
 import io
 import ipaddress

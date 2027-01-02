@@ -1,9 +1,5 @@
 # TODO
 
-## On GitHub
-
-- Push the split of the window into files, then check the run of [build-exe.yml](.github/workflows/build-exe.yml).
-
 ## To check by hand
 
 - Install it with pipx on Ubuntu or Mint, with the steps of the README.
@@ -32,7 +28,3 @@
 - The menu of the Wi-Fi adapters on a Linux computer that has two of them.
 - The start after a login: turn on Start with Windows, sign out and in again, and look for the icon beside the
   clock. On Linux too, where it is Start after login.
-
-## To decide
-
-- `import base64` in [test_identify.py](planwatch/test_identify.py): nothing there uses it. Take it out?
