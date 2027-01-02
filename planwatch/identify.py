@@ -85,6 +85,7 @@ MODEL_KEYS = ("md", "model", "am", "rpmd", "ty", "app", "board")
 # The models that Linux computers and network drives give, to get an icon on a Mac.
 FALSE_MODELS = ("xserve", "rackmac", "macsamba", "timecapsule")
 
+# The kinds of records in DNS: https://www.rfc-editor.org/rfc/rfc1035, and SRV in RFC 2782. mDNS is RFC 6762, LLMNR RFC 4795.
 A, PTR, TXT, SRV = 1, 12, 16, 33
 MDNS = ("224.0.0.251", 5353)
 LLMNR = ("224.0.0.252", 5355)
@@ -94,7 +95,7 @@ QUESTIONS = {"mDNS": (0, 0, 0x8001), "LLMNR": (1, 0, 1), "DNS": (1, 0x100, 1)}
 SSDP = ("239.255.255.250", 1900)
 SEARCH = ('M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\n'
           "ST: {}\r\n\r\n")
-# The question for all names of a computer: the name "*", in the coding of NetBIOS.
+# The question for all names of a computer (0x21): the name "*", in the coding of NetBIOS. https://www.rfc-editor.org/rfc/rfc1002
 NETBIOS = struct.pack(">6H", 1, 0, 1, 0, 0, 0) + b"\x20CK" + b"A" * 30 + b"\0" + struct.pack(">2H", 0x21, 1)
 # What a router calls itself in UPnP.
 GATEWAYS = ("urn:schemas-upnp-org:device:InternetGatewayDevice:1", "urn:schemas-upnp-org:device:InternetGatewayDevice:2")
@@ -513,6 +514,7 @@ def ask_llmnr(own, ips):
 def read_netbios(packet):
     """Returns the name of a computer in an answer of NetBIOS, or an empty text."""
     try:
+        # The list comes after the header (12 bytes), the name that was asked for (34) and what it is (10).
         at = 12 + 34 + 10
         for number in range(packet[at]):
             row = packet[at + 1 + number * 18:at + 19 + number * 18]
@@ -642,65 +644,84 @@ def identify(connection, devices, checked):
     """
     # What is sent to an address outside the range goes to the router, so nothing can be asked there.
     ips = [ip for addresses in devices.values() for ip in addresses if ipaddress.ip_address(ip) in connection.network]
-    own = connection.ip
-    found = run_together(lambda job: job[1](), [
-        ("mdns", lambda: ask_mdns(own, ips)),
-        ("pages", lambda: ask_ssdp(own)),
-        ("llmnr", lambda: ask_llmnr(own, ips)),
-        ("netbios", lambda: ask_netbios(own, ips)),
-        ("ports", lambda: check_ports([ip for mac in checked for ip in devices[mac] if ip in ips])),
-    ], seconds=45)
-    found = {name: result for (name, _), result in found.items()}
-    places = [place for place in found.get("pages", ()) if place[0] in ips or place[0] == connection.gateway]
-    answers = found.get("ports", {})
-    open_ports = {place: greeting for place, greeting in answers.items() if greeting is not None}
-    servers = {connection.gateway, *(ip for ip, port in open_ports if port == 53)} - {"", own}
-    more = run_together(lambda job: job[1](), [
-        ("dns", lambda: ask_dns(own, servers, ips)),
-        ("pages", lambda: run_together(read_description, places, seconds=12)),
-        ("titles", lambda: run_together(read_web_page, [place for place in open_ports if place[1] in (80, 8080)], seconds=12)),
-        ("keys", lambda: run_together(ask_ssh_key, [ip for ip, port in open_ports if port == 22], seconds=12)),
-    ], seconds=15)
-    found.update({name: result for (name, _), result in more.items()})
-    pages, titles = found.get("pages", {}), found.get("titles", {})
-
+    found = ask_devices(connection, ips, [ip for mac in checked for ip in devices[mac] if ip in ips])
     result = {}
     for mac, addresses in devices.items():
         outside = not set(addresses) & set(ips)
-        ports = mac in checked and not outside
-        facts = {"names": {}, "make": "", "model": "", "system": "", "services": [], "types": [], "ports": None, "page": "",
-                 "key": "", "outside": outside,
-                 # Whether no port answers, not even to say that it is closed.
-                 "silent": ports and not any(ip in addresses for ip, _ in answers)}
+        facts = result[mac] = {"names": {}, "make": "", "model": "", "system": "", "services": [], "types": [], "ports": None,
+                               "page": "", "key": "", "outside": outside, "silent": False}
         if mac in connection.cards:
             facts["names"]["system"] = clean_text(socket.gethostname())
         for ip in addresses:
-            said = found.get("mdns", {}).get(ip, {"host": "", "services": {}})
-            name, model, services = read_mdns(said)
-            shown = [page for (place, _), page in sorted(pages.items()) if place == ip]
-            upnp_name, make, upnp_model, types = merge_descriptions(shown)
-            names = {"mDNS": name, "UPnP": upnp_name, "host": said["host"], "LLMNR": found.get("llmnr", {}).get(ip, ""),
-                     "NetBIOS": found.get("netbios", {}).get(ip, ""), "DNS": found.get("dns", {}).get(ip, "")}
-            for source, text in names.items():
-                if is_name(text):
-                    facts["names"].setdefault(source, text)
-            facts["make"] = facts["make"] or make
-            facts["model"] = facts["model"] or upnp_model or model
-            if "_nearbypresence._tcp" in services or re.match(r"Android(_|-\d|$)", said["host"]):
-                facts["system"] = "Android"
-            facts["services"] = sorted({*facts["services"], *services})
-            facts["types"] = sorted({*facts["types"], *types})
-            if ports:
-                facts["ports"] = {**(facts["ports"] or {}), **{
-                    str(port): greeting for (place, port), greeting in sorted(open_ports.items()) if place == ip}}
-            facts["page"] = facts["page"] or next(
-                (title for (place, _), title in sorted(titles.items()) if place == ip and title), "")
-            facts["key"] = facts["key"] or found.get("keys", {}).get(ip, "")
-        if list(facts["ports"] or ()) == ["6668"]:
-            # The gadgets that the app Smart Life controls, of many makers, say nothing but have this port.
-            facts["make"] = facts["make"] or "Tuya"
-        result[mac] = facts
+            add_answers(facts, ip, found)
+        if mac in checked and not outside:
+            add_ports(facts, addresses, found["ports"])
     return result
+
+
+def run_jobs(jobs, seconds):
+    """Runs functions at the same time. Returns what each one returned by its name, or nothing for one that failed or took
+    too long."""
+    done = run_together(lambda name: jobs[name](), jobs, seconds=seconds)
+    return {name: done.get(name, {}) for name in jobs}
+
+
+def ask_devices(connection, ips, checked):
+    """Asks devices in all the ways. Returns the answers by the way, and in each by IP address, or by IP address and port or page.
+
+    checked has the IP addresses of those whose ports it checks.
+    """
+    own = connection.ip
+    found = run_jobs({
+        "mdns": lambda: ask_mdns(own, ips),
+        "places": lambda: ask_ssdp(own),
+        "llmnr": lambda: ask_llmnr(own, ips),
+        "netbios": lambda: ask_netbios(own, ips),
+        "ports": lambda: check_ports(checked),
+    }, seconds=45)
+    # These answers tell whom to ask more: who has a page, a name server or a key.
+    places = [place for place in found["places"] if place[0] in ips or place[0] == connection.gateway]
+    open_ports = [place for place, greeting in found["ports"].items() if greeting is not None]
+    servers = {connection.gateway, *(ip for ip, port in open_ports if port == 53)} - {"", own}
+    return {**found, **run_jobs({
+        "dns": lambda: ask_dns(own, servers, ips),
+        "pages": lambda: run_together(read_description, places, seconds=12),
+        "titles": lambda: run_together(read_web_page, [place for place in open_ports if place[1] in (80, 8080)], seconds=12),
+        "keys": lambda: run_together(ask_ssh_key, [ip for ip, port in open_ports if port == 22], seconds=12),
+    }, seconds=15)}
+
+
+def add_answers(facts, ip, found):
+    """Adds what a device answered at one of its IP addresses to the facts about it. What an address before this one said stays."""
+    said = found["mdns"].get(ip, {"host": "", "services": {}})
+    name, model, services = read_mdns(said)
+    upnp_name, make, upnp_model, types = merge_descriptions(
+        [page for (place, _), page in sorted(found["pages"].items()) if place == ip])
+    names = {"mDNS": name, "UPnP": upnp_name, "host": said["host"], "LLMNR": found["llmnr"].get(ip, ""),
+             "NetBIOS": found["netbios"].get(ip, ""), "DNS": found["dns"].get(ip, "")}
+    for source, text in names.items():
+        if is_name(text):
+            facts["names"].setdefault(source, text)
+    facts["make"] = facts["make"] or make
+    facts["model"] = facts["model"] or upnp_model or model
+    if "_nearbypresence._tcp" in services or re.match(r"Android(_|-\d|$)", said["host"]):
+        facts["system"] = "Android"
+    facts["services"] = sorted({*facts["services"], *services})
+    facts["types"] = sorted({*facts["types"], *types})
+    facts["page"] = facts["page"] or next(
+        (title for (place, _), title in sorted(found["titles"].items()) if place == ip and title), "")
+    facts["key"] = facts["key"] or found["keys"].get(ip, "")
+
+
+def add_ports(facts, addresses, answers):
+    """Adds the open ports of a device to the facts about it, with what each one said."""
+    # Whether no port answers, not even to say that it is closed.
+    facts["silent"] = not any(ip in addresses for ip, _ in answers)
+    facts["ports"] = {str(port): greeting for ip in addresses for (place, port), greeting in sorted(answers.items())
+                      if place == ip and greeting is not None}
+    if list(facts["ports"]) == ["6668"]:
+        # The gadgets that the app Smart Life controls, of many makers, say nothing but have this port.
+        facts["make"] = facts["make"] or "Tuya"
 
 
 def guess_kind(facts, maker, private):

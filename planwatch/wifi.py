@@ -25,7 +25,19 @@ TURNED_OFF = "Wi-Fi is turned off. Turn it on to see the networks. It does not h
 NOT_ALLOWED = "Windows shows Wi-Fi networks only to apps that may use the location, as the networks around you tell where " \
               "you are. In the settings, turn on \u201cLocation services\u201d and \u201cLet desktop apps access your location\u201d."
 
-# The ways to sign in (AKM suites) of the element of an announcement that is about security (RSN).
+# An announcement is a row of elements with a number each. These have the names of the standard, IEEE 802.11, and the Linux
+# kernel lists all of them: https://github.com/torvalds/linux/blob/master/include/linux/ieee80211.h (WLAN_EID_...).
+# RSN is about security, and the OPERATION ones tell the channels: HT is Wi-Fi 4, VHT is Wi-Fi 5, HE is Wi-Fi 6, EHT is Wi-Fi 7.
+BSS_LOAD, RSN, HT_OPERATION, VHT_OPERATION = 11, 48, 61, 192
+# A maker has elements of its own, which start with its number. WPA and WPS are two of Microsoft.
+VENDOR, WPA_START, WPS_START = 221, b"\0\x50\xf2\x01", b"\0\x50\xf2\x04"
+# The numbers of one byte ran out, so the newest elements have a second one after this.
+EXTENSION, HE_OPERATION, EHT_OPERATION = 255, b"\x24", b"\x6a"
+# The values about the maker and the model in the element about WPS.
+WPS_MAKER, WPS_MODEL = 0x1021, 0x1023
+# In an element about security: the old encryption in the list of the ciphers, and the sign-in with a name in that of the ways.
+TKIP, IEEE_802_1X = 2, 1
+# The ways to sign in (AKM suites) of the element about security (RSN).
 SIGN_IN = {
     1: ("WPA2", "802.1X"), 2: ("WPA2",), 3: ("WPA2", "802.1X"), 4: ("WPA2",), 5: ("WPA2", "802.1X"), 6: ("WPA2",),
     8: ("WPA3",), 9: ("WPA3",), 11: ("WPA3", "802.1X"), 12: ("WPA3", "802.1X"), 13: ("WPA3", "802.1X"), 18: ("OWE",),
@@ -203,22 +215,22 @@ def read_announcement(data, protected):
     """Returns what an announcement says, as fields of AccessPoint. protected is whether it asks for a password."""
     words, found = set(), {}
     for number, content in read_elements(data):
-        if number == 48:
+        if number == RSN:
             ciphers, ways = read_suites(content)
             words.update(*(SIGN_IN.get(way, ()) for way in ways))
-            found["tkip"] = found.get("tkip", False) or 2 in ciphers
+            found["tkip"] = found.get("tkip", False) or TKIP in ciphers
             if not words:
                 words.add("WPA2")
-        elif number == 221 and content[:4] == b"\0\x50\xf2\x01":
+        elif number == VENDOR and content[:4] == WPA_START:
             ciphers, ways = read_suites(content[4:])
-            words.update(("WPA", "802.1X") if 1 in ways else ("WPA",))
-            found["tkip"] = found.get("tkip", False) or 2 in ciphers
-        elif number == 221 and content[:4] == b"\0\x50\xf2\x04":
+            words.update(("WPA", "802.1X") if IEEE_802_1X in ways else ("WPA",))
+            found["tkip"] = found.get("tkip", False) or TKIP in ciphers
+        elif number == VENDOR and content[:4] == WPS_START:
             values = read_wps(content[4:])
             found["wps"] = True
             found["make"], found["model"] = (clean_text(values.get(key, b"").decode("utf-8", "replace"), 40).strip()
-                                             for key in (0x1021, 0x1023))
-        elif number == 11 and len(content) >= 3:
+                                             for key in (WPS_MAKER, WPS_MODEL))
+        elif number == BSS_LOAD and len(content) >= 3:
             found["load"] = int.from_bytes(content[:2], "little"), round(content[2] * 100 / 255)
     if protected and not words:
         words.add("WEP")
@@ -234,21 +246,21 @@ def read_span(data, frequency):
     """
     middle, width, wide = frequency, 20, None
     for number, content in read_elements(data):
-        if number == 61 and len(content) > 1 and content[1] & 3 in (1, 3):
-            # Wi-Fi 4: a second channel above or below.
+        if number == HT_OPERATION and len(content) > 1 and content[1] & 3 in (1, 3):
+            # Wi-Fi 4: a second channel above (1) or below (3).
             middle, width = frequency + (10 if content[1] & 3 == 1 else -10), 40
-        elif number == 192 and len(content) > 2 and content[0]:
+        elif number == VHT_OPERATION and len(content) > 2 and content[0]:
             # Wi-Fi 5: more than 40 MHz. Old devices say 160 with a 2 and only its middle.
             code, first, second = content[:3]
             wide = (3, first - 8, first) if code == 2 else (3, first, second)
-        elif number == 255 and content[:1] == b"\x24":
-            # Wi-Fi 6 says it only at 6 GHz, after two parts that can be missing.
+        elif number == EXTENSION and content[:1] == HE_OPERATION:
+            # Wi-Fi 6 says it only at 6 GHz (0x20000), after two parts that can be missing (0x4000 and 0x8000).
             flags = int.from_bytes(content[1:4], "little")
             place = 8 + (3 if flags & 0x4000 else 0) + (1 if flags & 0x8000 else 0)
             if flags & 0x20000 and len(content) > place + 2:
                 wide = (content[place] & 3, content[place + 1], content[place + 2])
-        elif number == 255 and content[:1] == b"\x6a" and len(content) > 8 and content[1] & 1:
-            # Wi-Fi 7.
+        elif number == EXTENSION and content[:1] == EHT_OPERATION and len(content) > 8 and content[1] & 1:
+            # Wi-Fi 7, which says with a 1 whether it is there.
             wide = (content[6] & 7, content[7], content[8])
     if wide:
         # How often 20 MHz are doubled, then the channel in the middle of up to 80 MHz, and that in the middle of more.
@@ -272,6 +284,7 @@ def find_span(frequency, width):
     if frequency < 3000:
         low = frequency - (30 if width == 40 and frequency > 2440 else 10)
     else:
+        # Where the channels 36 and 149 begin, and the channel 1 at 6 GHz.
         start = 5170 if frequency < 5730 else 5735 if frequency < 5925 else 5945
         low = start + (frequency - 10 - start) // width * width
     return low, low + width

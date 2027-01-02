@@ -62,7 +62,7 @@ class WifiTab:
         self.next_look = self.last_end = 0
         self.last_look = ""
         self.table = Table(place, app, WIFI_COLUMNS, ("signal", True), selectmode="browse")
-        self.table.bind("<<TreeviewSelect>>", lambda event: app.show_details())
+        self.table.bind("<<TreeviewSelect>>", lambda event: app.details.show_details())
         app.add_menu(self.table, (
             ("It's mine", self.accept_chosen), ("Copy details", self.copy_chosen), ("Copy MAC address", self.copy_mac)))
         self.graph = WifiGraph(place, app, self)
@@ -92,11 +92,11 @@ class WifiTab:
 
     def plan_look(self):
         """Works out when the next look starts: after the interval of the app, or soon when there is a problem."""
-        self.next_look = self.last_end + (5 if self.problem else self.app.every or float("inf"))
+        self.next_look = self.last_end + (5 if self.problem else self.app.watch.every or float("inf"))
 
     def is_watching(self):
         """Returns whether it looks for imitations of your Wi-Fi: on your network, and when the user did not turn that off."""
-        return bool(self.app.connection) and self.app.home and self.app.is_on("wifi")
+        return bool(self.app.watch.connection) and self.app.watch.home and self.app.watch.is_on("wifi")
 
     def tick(self, now):
         """Starts a look when it is time."""
@@ -134,7 +134,7 @@ class WifiTab:
             # What the system knew before can lack an access point of yours, which would seem to be new later on.
             strange = take_points(self.app.registry, self.points, self.owners)
             if strange:
-                self.app.warn_wifi(strange)
+                self.app.notices.warn_wifi(strange)
 
     ############################################################################
     # The adapters
@@ -277,7 +277,7 @@ class WifiTab:
                 f"point{'s' if len(self.points) != 1 else ''}. Last look at {self.last_look}"
         if self.looking or self.next_look <= time.monotonic():
             return state + ", looking now"
-        if self.app.every >= 300:
+        if self.app.watch.every >= 300:
             state += time.strftime(", the next at %H:%M", time.localtime(time.time() + self.next_look - time.monotonic()))
         return state
 
@@ -322,7 +322,7 @@ class WifiTab:
         if self.table.exists(mac):
             self.table.selection_set(mac)
             self.table.show_row(mac)
-        self.app.show_details()
+        self.app.details.show_details()
 
     def can_accept(self):
         """Returns whether there is a doubt about the chosen access point, which the user can take away."""

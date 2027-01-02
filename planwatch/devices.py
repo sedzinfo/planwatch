@@ -402,49 +402,57 @@ class Registry:
                 self.lose_network(now, clock)
                 return Sighting(False, [])
             if self.routers:
-                # One warning while it is there, and another one each time that it is back after a while.
-                if router not in self.strangers or router != self.router and clock - self.strangers[router] >= AWAY:
-                    changed = (self.routers[-1], router)
-                    self.record("router changed", note=f"{connection.gateway} was {self.routers[-1]}, and now it is {router}",
-                                now=now)
-                self.strangers[router] = clock
+                changed = self.see_stranger(connection.gateway, router, now, clock)
         if learning or not self.routers or router in self.routers:
             self.accept_router(router)
         self.own, self.router = own, router
 
-        warn, back = [], []
         # After a start, or after the network was gone, every device comes back: only the log file has those rows.
         again = not self.online
-        for mac, ips in found.items():
-            device = self.devices.get(mac)
-            fresh = device is None
-            if fresh:
-                device = self.devices[mac] = Device(mac, first=now)
-            if mac in own and device.trust == NEW:
-                device.trust = TRUSTED
-            # After a start of the app only the time of day tells how long a device was away.
-            away = clock - self.seen[mac] if mac in self.seen else now - device.last
-            device.first = device.first or now
-            if ips != device.ips:
-                device.earlier = [ip for ip in dict.fromkeys(device.ips + device.earlier) if ip not in ips][:10]
-                device.ips = list(ips)
-            device.last = now
-            self.seen[mac] = clock
-            if fresh:
-                self.record("new device", device, now=now)
-            elif mac not in self.online:
-                note = f"after {format_length(away)}" if mac in self.seen and away >= 60 and not again else ""
-                self.record("online", device, note, now, log_only=again)
-            if mac not in self.online and (fresh or not 0 <= away < AWAY):
-                back.append(mac)
-                if (device.trust != TRUSTED or device.alarms) and not learning:
-                    warn.append(mac)
-            self.online.add(mac)
+        back = [mac for mac, ips in found.items() if self.see_device(mac, ips, again, now, clock)]
         for mac in sorted(self.online - set(found)):
             if clock - self.seen[mac] >= GONE:
                 self.online.discard(mac)
                 self.record("offline", self.devices[mac], now=now)
+        warn = [mac for mac in back if self.needs_look(mac) and not learning]
         return Sighting(True, warn, tuple(back), changed)
+
+    def see_stranger(self, gateway, router, now, clock):
+        """Takes in that another router is there in place of yours. Returns the MAC addresses of both, yours first, if that is
+        worth a warning, and otherwise an empty tuple."""
+        # One warning while it is there, and another one each time that it is back after a while.
+        again = router not in self.strangers or router != self.router and clock - self.strangers[router] >= AWAY
+        self.strangers[router] = clock
+        if not again:
+            return ()
+        self.record("router changed", note=f"{gateway} was {self.routers[-1]}, and now it is {router}", now=now)
+        return self.routers[-1], router
+
+    def see_device(self, mac, ips, again, now, clock):
+        """Takes in that a device is there, at these IP addresses. Returns whether it is new, or back after a while.
+
+        again is whether all of them come back, as after a start.
+        """
+        fresh, was_there = mac not in self.devices, mac in self.online
+        if fresh:
+            self.devices[mac] = Device(mac, first=now)
+        device = self.devices[mac]
+        if mac in self.own and device.trust == NEW:
+            device.trust = TRUSTED
+        # After a start of the app only the time of day tells how long a device was away.
+        away = clock - self.seen[mac] if mac in self.seen else now - device.last
+        device.first = device.first or now
+        if ips != device.ips:
+            device.earlier = [ip for ip in dict.fromkeys(device.ips + device.earlier) if ip not in ips][:10]
+            device.ips = list(ips)
+        device.last = now
+        self.seen[mac] = clock
+        self.online.add(mac)
+        if fresh:
+            self.record("new device", device, now=now)
+        elif not was_there:
+            self.record("online", device, f"after {format_length(away)}" if away >= 60 and not again else "", now, log_only=again)
+        return not was_there and (fresh or not 0 <= away < AWAY)
 
     def lose_network(self, now=None, clock=None):
         """Takes in that there is no network to watch. A short break, as of the Wi-Fi, does not count."""
@@ -500,6 +508,11 @@ class Registry:
         for kind, mark in marks.items():
             # What it says now comes last.
             known[kind] = [*(text for text in known.get(kind, ()) if text != mark), mark][-MOST_ALARMS:]
+
+    def needs_look(self, mac):
+        """Returns whether a device is worth a warning: you do not trust it, or something happened."""
+        device = self.devices.get(mac)
+        return bool(device) and (device.trust != TRUSTED or bool(device.alarms))
 
     def find(self, *ips):
         """Returns the device that is there with the first of these IP addresses that one has, or None."""

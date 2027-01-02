@@ -50,6 +50,8 @@ def prove_site(ip, name):
 
 def prove_stun(ip, name):
     """Returns whether a STUN server is at an address, which tells video calls and cameras how to find each other."""
+    # A question (1) with nothing in it (0), the number that stands in all of STUN, and one of its own, which is in the answer
+    # too: https://www.rfc-editor.org/rfc/rfc8489
     question = struct.pack(">2HL", 1, 0, 0x2112A442) + os.urandom(12)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(1)

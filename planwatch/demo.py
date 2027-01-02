@@ -11,10 +11,10 @@ import time
 import tkinter as tk
 from pathlib import Path
 
-from planwatch.app import TITLE, App
+from planwatch.app import App
 from planwatch.devices import NEW, TRUSTED, UNTRUSTED, Device, Registry
 from planwatch.dhcp import Server
-from planwatch.helpers import WINDOWS
+from planwatch.helpers import TITLE, WINDOWS
 from planwatch.names import NAMES, Answer
 from planwatch.network import Connection
 from planwatch.security import describe_port
@@ -184,7 +184,7 @@ def start_demo(joins, every, quiet=False, with_tray=False):
 def run_demo():
     """Shows the app with the made-up devices until it is closed. Returns the exit code."""
     app = start_demo(joins=2, every=4)
-    app.root.after(30000, lambda: app.trap.touched.update(TOUCHED))
+    app.root.after(30000, lambda: app.watch.trap.touched.update(TOUCHED))
     app.root.protocol("WM_DELETE_WINDOW", app.quit)
     app.show()
     app.root.mainloop()
@@ -203,7 +203,7 @@ def run_smoke_test(quiet=False):
     late = LATE[1]
     place = tempfile.TemporaryDirectory()
     log = Path(place.name) / "log.csv"
-    app.ask_log_file = lambda: str(log)
+    app.settings_bar.ask_log_file = lambda: str(log)
     # The clipboard stays as it is.
     copied = []
     app.copy = copied.append
@@ -213,98 +213,99 @@ def run_smoke_test(quiet=False):
             errors.append(AssertionError(what))
 
     def use_table():
-        check(len(app.table.get_children()) >= len(DEVICES), "the devices are in the table")
+        check(len(app.device_tab.table.get_children()) >= len(DEVICES), "the devices are in the table")
         for name in app.filter_buttons:
             app.filter_buttons[name].invoke()
         app.filter_buttons["all"].invoke()
         for column in ("ip", "ip", "last", "security", "ping", "trust"):
-            app.table.sort_by(column)
+            app.device_tab.table.sort_by(column)
         app.query.set("camera")
-        check(len(app.table.get_children()) == 1, "the search finds the camera")
-        app.choose([DEVICES[9][1]])
+        check(len(app.device_tab.table.get_children()) == 1, "the search finds the camera")
+        app.device_tab.choose([DEVICES[9][1]])
 
     def use_details():
-        check("Telnet" in app.texts[1].get("1.0", "end"), "the camera has a warning about Telnet")
-        app.label.insert(0, "Garage camera")
-        app.save_label()
+        check("Telnet" in app.details.texts[1].get("1.0", "end"), "the camera has a warning about Telnet")
+        app.details.label.insert(0, "Garage camera")
+        app.details.save_label()
         check(app.registry.devices[DEVICES[9][1]].get_name() == "Garage camera", "the camera has its new name")
-        app.buttons["Trust"].invoke()
-        app.buttons["Check now"].invoke()
-        app.buttons["Copy"].invoke()
+        app.details.buttons["Trust"].invoke()
+        app.details.buttons["Check now"].invoke()
+        app.details.buttons["Copy"].invoke()
         app.copy_list()
         check("Garage camera" in copied[-1], "the list is copied")
         # The switch for the start after a login does nothing here, as the demo has no folder.
-        for switch in app.switches.values():
+        for switch in app.settings_bar.switches.values():
             switch.turn()
             root.update_idletasks()
-        for name, choice in app.choices.items():
+        for name, choice in app.settings_bar.choices.items():
             for on in (False, True):
                 choice.set(on)
-                app.set_choice(name)
+                app.settings_bar.set_choice(name)
         check("Garage camera" in log.read_text(encoding="utf-8-sig"), "the log file has the devices")
         app.interval.set(300)
         app.set_interval()
         check("5 minutes" in app.interval_button.cget("text"), "the interval is the chosen one")
-        app.every = 0.5
-        app.plan_scan()
+        app.watch.every = 0.5
+        app.watch.plan_scan()
 
     def answer():
-        check(app.table.set(DEVICES[0][1], "ping") == "<1 ms", "the router answers a ping")
-        check(app.notice is not None, "the new device has a warning")
-        if app.notice:
-            app.notice.buttons["Trust"].invoke()
+        check(app.device_tab.table.set(DEVICES[0][1], "ping") == "<1 ms", "the router answers a ping")
+        check(app.notices.notice is not None, "the new device has a warning")
+        if app.notices.notice:
+            app.notices.notice.buttons["Trust"].invoke()
         check(app.registry.devices[late].trust == TRUSTED, "the new device is trusted")
-        app.buttons["Forget"].invoke()
+        app.details.buttons["Forget"].invoke()
         app.hide()
         root.after(300, app.show)
-        app.trap.touched = dict(TOUCHED)
+        app.watch.trap.touched = dict(TOUCHED)
 
     def use_warning():
         pi = app.registry.devices[DEVICES[7][1]]
-        check(pi.alarms and app.notice, "the device that touched a trap has a warning")
-        if app.notice:
-            app.notice.buttons["Trust"].invoke()
-        check(pi.accepted and not pi.alarms and not app.notice, "the warning is answered")
+        check(pi.alarms and app.notices.notice, "the device that touched a trap has a warning")
+        if app.notices.notice:
+            app.notices.notice.buttons["Trust"].invoke()
+        check(pi.accepted and not pi.alarms and not app.notices.notice, "the warning is answered")
         root.after(300, app.filter_buttons["wifi"].invoke)
 
     def use_wifi():
-        table = app.wifi.table
-        check(app.wifi_notice is not None, "the imitation of a network has a warning")
-        if app.wifi_notice:
-            app.wifi_notice.buttons["Show"].invoke()
+        table = app.wifi_tab.table
+        check(app.notices.wifi_notice is not None, "the imitation of a network has a warning")
+        if app.notices.wifi_notice:
+            app.notices.wifi_notice.buttons["Show"].invoke()
         check(table.selection() == (IMITATION,), "the warning shows the imitation in the table")
         check(len(table.get_children()) == len(ACCESS_POINTS), "the Wi-Fi networks are in the table")
         for column in ("name", "channel", "security", "state", "signal"):
             table.sort_by(column)
         table.selection_set(IMITATION)
-        app.show_details()
-        check("imitation" in app.texts[1].get("1.0", "end"), "the imitation of a network has a warning")
-        app.wifi.copy_chosen()
+        app.details.show_details()
+        check("imitation" in app.details.texts[1].get("1.0", "end"), "the imitation of a network has a warning")
+        app.wifi_tab.copy_chosen()
         check("Espressif" in copied[-1], "the details of the network are copied")
         app.copy_list()
         check("eduroam" in copied[-1], "the networks are copied")
         table.selection_set(())
-        app.wifi.view_buttons["graph"].invoke()
+        app.wifi_tab.view_buttons["graph"].invoke()
         if quiet:
             # A window that never shows gives the graph neither a window of its own nor a size.
-            app.wifi.graph.winfo_id()
-            app.wifi.graph.event_generate("<Configure>", width=app.scale(1300), height=app.scale(400))
+            app.wifi_tab.graph.winfo_id()
+            app.wifi_tab.graph.event_generate("<Configure>", width=app.scale(1300), height=app.scale(400))
 
     def use_graph():
-        graph = app.wifi.graph
-        check(set(graph.arches) == set(app.wifi.points), "the Wi-Fi networks are in the graph")
+        graph = app.wifi_tab.graph
+        check(set(graph.arches) == set(app.wifi_tab.points), "the Wi-Fi networks are in the graph")
         arch = graph.arches[IMITATION]
         x, y = round((arch.left + arch.right) / 2), round(arch.top)
         for event in ("<Motion>", "<Button-1>"):
             graph.event_generate(event, x=x, y=y)
         check(graph.find_withtag("tip"), "the graph tells what is under the mouse")
-        check("imitation" in app.texts[1].get("1.0", "end"), "a click in the graph chooses a network")
-        app.wifi.view_buttons["table"].invoke()
-        app.wifi.adapter_menu.invoke(ADAPTERS["usb"])
+        check("imitation" in app.details.texts[1].get("1.0", "end"), "a click in the graph chooses a network")
+        app.wifi_tab.view_buttons["table"].invoke()
+        app.wifi_tab.adapter_menu.invoke(ADAPTERS["usb"])
 
     def use_adapter():
-        check(ADAPTERS["usb"] in app.wifi.adapter_button.cget("text"), "the Wi-Fi adapter is the chosen one")
-        check({app.wifi.table.set(row, "band") for row in app.wifi.table.get_children()} == {"2.4 GHz"}, "its networks are in the table")
+        check(ADAPTERS["usb"] in app.wifi_tab.adapter_button.cget("text"), "the Wi-Fi adapter is the chosen one")
+        bands = {app.wifi_tab.table.set(row, "band") for row in app.wifi_tab.table.get_children()}
+        check(bands == {"2.4 GHz"}, "its networks are in the table")
         root.after(500, app.quit)
 
     def wait_for(fits, step, since=None):
@@ -315,14 +316,14 @@ def run_smoke_test(quiet=False):
         else:
             root.after(100, wait_for, fits, step, since)
 
-    wait_for(lambda: app.last_scan, use_table)
-    wait_for(lambda: app.table.selection(), use_details)
-    wait_for(lambda: app.notice and app.label.get(), answer)
-    wait_for(lambda: app.notice and DEVICES[7][1] in app.warned, use_warning)
+    wait_for(lambda: app.watch.last_scan, use_table)
+    wait_for(lambda: app.device_tab.table.selection(), use_details)
+    wait_for(lambda: app.notices.notice and app.details.label.get(), answer)
+    wait_for(lambda: app.notices.notice and DEVICES[7][1] in app.notices.warned, use_warning)
     wait_for(lambda: late in app.registry.devices and app.registry.devices[late].trust == TRUSTED and app.filter == "wifi"
-             and app.wifi.looks > 1, use_wifi)
-    wait_for(lambda: app.wifi.graph.arches, use_graph)
-    wait_for(lambda: 0 < len(app.wifi.points) < len(ACCESS_POINTS), use_adapter)
+             and app.wifi_tab.looks > 1, use_wifi)
+    wait_for(lambda: app.wifi_tab.graph.arches, use_graph)
+    wait_for(lambda: 0 < len(app.wifi_tab.points) < len(ACCESS_POINTS), use_adapter)
     root.after(60000, lambda: (check(False, "the test ended by itself"), root.destroy()))
     root.mainloop()
     place.cleanup()

@@ -2,8 +2,7 @@
 
 ## On GitHub
 
-- Push the new checks (trap ports, imitations of the Wi-Fi, DHCP and DNS) and the column Ping, then check the run of
-  [build-exe.yml](.github/workflows/build-exe.yml).
+- Push the split of the window into files, then check the run of [build-exe.yml](.github/workflows/build-exe.yml).
 
 ## To check by hand
 
@@ -34,14 +33,6 @@
 - The start after a login: turn on Start with Windows, sign out and in again, and look for the icon beside the
   clock. On Linux too, where it is Start after login.
 
-## Code that is hard to follow
+## To decide
 
-- [app.py](planwatch/app.py) has 1,390 lines, and its class `App` 78 functions that share about 80 values. Take the
-  warnings, the history with the log file and the card of a device out of it, as
-  [wifi_tab.py](planwatch/wifi_tab.py) is already.
-- `see()` in [devices.py](planwatch/devices.py) and `identify()` in [identify.py](planwatch/identify.py) do too much in
-  one function. Split them into steps with names.
-- [wifi.py](planwatch/wifi.py) and [dhcp.py](planwatch/dhcp.py) read packets by bare numbers, such as 48, 221, 12 and 60.
-  Give the numbers names, and link the standards (IEEE 802.11, RFC 2131 and 2132).
-- The section Development of the README lists the files. It does not say how a look goes through them, nor what to change
-  for a new column, port or check.
+- `import base64` in [test_identify.py](planwatch/test_identify.py): nothing there uses it. Take it out?

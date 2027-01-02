@@ -443,40 +443,99 @@ The devices and networks in these pictures are made up. The pictures follow your
 
 ## Development
 
-The package [planwatch](planwatch) has these parts:
+### The files
 
-- [app.py](planwatch/app.py): the window and the warnings;
+The package [planwatch](planwatch) uses only the Python standard library. These files make the window and the icon:
+
+- [app.py](planwatch/app.py): puts the window together from the parts below, and has what they share;
+- [device_tab.py](planwatch/device_tab.py), [history_tab.py](planwatch/history_tab.py) and
+  [wifi_tab.py](planwatch/wifi_tab.py): the tabs of the devices, the history and the Wi-Fi networks;
+- [wifi_graph.py](planwatch/wifi_graph.py): the graph in the tab of the Wi-Fi networks;
+- [picture.py](planwatch/picture.py): draws its lines with smooth edges, which Tk can't;
+- [table.py](planwatch/table.py): what the tables of the devices and of the Wi-Fi networks share;
+- [details.py](planwatch/details.py): the bottom of the window, about the chosen device or network;
+- [settings_bar.py](planwatch/settings_bar.py): the last row, with the switches, the menu More checks and the log file;
+- [notices.py](planwatch/notices.py): the warnings;
+- [theme.py](planwatch/theme.py): the colors, the fonts and the looks of the buttons;
+- [tray.py](planwatch/tray.py): the icon beside the clock of Windows.
+
+These decide when something happens and what it means. They draw nothing, and they do not use the network
+themselves:
+
+- [watch.py](planwatch/watch.py): when to look for devices, whom to ask what it is, and when to run the checks;
+- [worker.py](planwatch/worker.py): the threads for what takes time, so that the window never stops for it;
+- [devices.py](planwatch/devices.py): the list of devices, its file, the history and the log file. What is
+  new, online, back after a while or another device than before is decided here;
+- [alarms.py](planwatch/alarms.py): what the checks found, and what of it is worth a warning;
+- [security.py](planwatch/security.py): the ports that are checked, and what they mean.
+
+These use the network:
+
 - [network.py](planwatch/network.py): finds the network of this computer and the devices on it;
 - [identify.py](planwatch/identify.py): finds out what a device is;
+- [ping.py](planwatch/ping.py): measures how fast the devices answer;
 - [dhcp.py](planwatch/dhcp.py): hears the name that a device tells when it joins, and asks who gives out the IP
   addresses;
 - [names.py](planwatch/names.py): checks whether the name servers tell the truth;
 - [trap.py](planwatch/trap.py): the trap ports;
-- [ping.py](planwatch/ping.py): measures how fast the devices answer;
-- [alarms.py](planwatch/alarms.py): what the checks found, and what of it is worth a warning;
-- [security.py](planwatch/security.py): the ports that are checked, and what they mean;
-- [wifi.py](planwatch/wifi.py): finds the Wi-Fi networks in reach, and what matters about them for security;
-- [wifi_tab.py](planwatch/wifi_tab.py): the tab that shows them;
-- [wifi_graph.py](planwatch/wifi_graph.py): the graph in that tab;
-- [picture.py](planwatch/picture.py): draws its lines with smooth edges, which Tk can't;
-- [table.py](planwatch/table.py): what the tables of the devices and of the Wi-Fi networks share;
-- [devices.py](planwatch/devices.py): the list of devices, its file, the history and the log file. What is
-  new, online, back after a while or another device than before is decided here;
-- [worker.py](planwatch/worker.py): the threads for what takes time, so that the window never stops for it;
-- [tray.py](planwatch/tray.py): the icon beside the clock of Windows;
+- [wifi.py](planwatch/wifi.py): finds the Wi-Fi networks in reach, and what matters about them for security.
+
+And the rest:
+
+- [helpers.py](planwatch/helpers.py): the small parts that the others share;
 - [icon.py](planwatch/icon.py): draws the icon of the app;
 - [autostart.py](planwatch/autostart.py): the start after a login;
 - [demo.py](planwatch/demo.py): the made-up devices and networks for `--demo`, the screenshots and the smoke
   test;
-- [helpers.py](planwatch/helpers.py): the small parts that the others share.
+- [fakes.py](planwatch/fakes.py): what the tests of the window share.
+
+### How a look goes
+
+1. `App.tick()` in [app.py](planwatch/app.py) runs four times a second. It hands the results of the jobs to the
+   parts that wait for them, and lets `Watch.tick()` in [watch.py](planwatch/watch.py) start new ones.
+2. When it is time, `Watch` starts a scan: `look()` in [network.py](planwatch/network.py), in a thread of
+   [worker.py](planwatch/worker.py).
+3. `Watch.take_scan()` takes the result, and `Registry.see()` in [devices.py](planwatch/devices.py) tells who is new,
+   back after a while or gone.
+4. `Watch` starts the pings, `ping_all()` in [ping.py](planwatch/ping.py), and the questions to the devices that are new
+   or hardly known, `identify()` in [identify.py](planwatch/identify.py).
+5. `Registry.add_facts()` keeps the answers. Now it is known what a new device is, so `Notices.warn()` in
+   [notices.py](planwatch/notices.py) shows the warning.
+6. `App.refresh()` brings the window up to date, after each result and every 15 seconds.
+
+The checks go the same way, each with an interval of its own. One function asks, and one in
+[alarms.py](planwatch/alarms.py) compares the answer with what was there before.
+
+### What to change
+
+- For a new column of the devices: its heading and its width in `COLUMNS` in
+  [device_tab.py](planwatch/device_tab.py), and its text in `Registry.describe()` in
+  [devices.py](planwatch/devices.py). If it does not sort by its text, as an IP address, also `get_sort_key()` in
+  [device_tab.py](planwatch/device_tab.py).
+- For a new port: a line in `PORTS` in [security.py](planwatch/security.py), with what is there, how much it matters and
+  why.
+- For a new check:
+  1. write the function that asks. It gets the `Connection` of [network.py](planwatch/network.py);
+  2. give it a name and an interval in `CHECKS` in [watch.py](planwatch/watch.py);
+  3. add it to the checks in `main()` in [app.py](planwatch/app.py), and with a made-up answer to those in `start_demo()`
+     in [demo.py](planwatch/demo.py);
+  4. write the function that takes the answer in [alarms.py](planwatch/alarms.py). It warns with `Registry.alarm()`, and
+     the name of the event goes into `ALARMS` in [devices.py](planwatch/devices.py);
+  5. call that function in `Watch.take_result()`;
+  6. add the check to `CHOICES` in [settings_bar.py](planwatch/settings_bar.py), if the user can turn it off;
+  7. add it to the tests that list the checks, in [test_watch.py](planwatch/test_watch.py) and
+     [test_settings_bar.py](planwatch/test_settings_bar.py).
 
 Everything that a device, a server or an access point sends can be made up, so [identify.py](planwatch/identify.py),
 [dhcp.py](planwatch/dhcp.py), [names.py](planwatch/names.py), [trap.py](planwatch/trap.py) and
 [wifi.py](planwatch/wifi.py) trust none of it: texts are cleaned and cut, lists have an end, pages are read only from
 the device that answered, and only their start.
 
-Run the tests in the top folder. They use neither your network nor your list of devices, and no window
-shows:
+### Tests
+
+Most files have their tests beside them, such as [test_watch.py](planwatch/test_watch.py) for
+[watch.py](planwatch/watch.py). Run them in the top folder. They use neither your network nor your list of
+devices, and no window shows:
 
 ```
 python -m unittest

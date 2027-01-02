@@ -19,9 +19,14 @@ from planwatch.identify import is_name
 # The port of the servers, that of the devices that ask, and the address of everybody on the network.
 PORT, ASKING = 67, 68
 EVERYBODY = "255.255.255.255"
-# How a question and an answer start, and what is before their options.
+# How a question and an answer start, and what is before their options. A packet has the number of the question at byte 4,
+# the MAC address of the device that asks at 28 and the options after 236: https://www.rfc-editor.org/rfc/rfc2131
 QUESTION, REPLY = b"\1\1\6", b"\2\1\6"
 MAGIC = b"\x63\x82\x53\x63"
+# The options that are read or sent, by their number: https://www.rfc-editor.org/rfc/rfc2132
+SUBNET_MASK, ROUTER, NAME_SERVERS, HOST_NAME, MESSAGE_TYPE, WISHES, VENDOR_CLASS, CLIENT, END = 1, 3, 6, 12, 53, 55, 60, 61, 255
+# The message of a device that looks for a server, and the kind of its MAC address.
+DISCOVER, ETHERNET = 1, 1
 # The seconds that the servers have for an answer. Some look first whether the address that they offer is free.
 ANSWER_TIME = 3
 # How many questions are read at once, so that a device that sends them without end does not stop the window, and how many
@@ -43,7 +48,7 @@ def read_options(packet, start):
     if packet[:3] != start or packet[236:240] != MAGIC:
         raise ValueError("another packet")
     options, place = {}, 240
-    while place + 1 < len(packet) and packet[place] != 255:
+    while place + 1 < len(packet) and packet[place] != END:
         number, size = packet[place], packet[place + 1]
         if number:
             options.setdefault(number, packet[place + 2:place + 2 + size])
@@ -59,7 +64,7 @@ def read_request(packet):
     that identify() returns. Anything else is a ValueError.
     """
     options = {number: value.decode("utf-8", "replace") for number, value in read_options(packet, QUESTION).items()}
-    name, kind = clean_text(options.get(12, "")), options.get(60, "")
+    name, kind = clean_text(options.get(HOST_NAME, "")), options.get(VENDOR_CLASS, "")
     android = re.match(r"android-dhcp-(\d+)", kind)
     system = f"Android {android[1]}" if android else "Windows" if kind == "MSFT 5.0" else ""
     return packet[28:34].hex(":"), {"names": {"DHCP": name} if is_name(name) else {}, "system": system}
@@ -71,7 +76,7 @@ def read_offer(packet, number):
     if packet[4:8] != number:
         raise ValueError("the answer to another question")
     routers, names = ([socket.inet_ntoa(value[at:at + 4]) for at in range(0, len(value) - 3, 4)]
-                      for value in (options.get(3, b""), options.get(6, b"")))
+                      for value in (options.get(ROUTER, b""), options.get(NAME_SERVERS, b"")))
     return routers[0] if routers else "", tuple(names)
 
 
@@ -83,8 +88,8 @@ def find_servers(connection):
     number, mac = os.urandom(4), bytes.fromhex(connection.mac.replace(":", ""))
     # The answer has to go to everybody (the bit in 0x80), as the system drops one that goes to an address that it does not
     # have. The options are: a question, who asks, and what it wants to know, which is the mask, the router and the names.
-    question = (QUESTION + b"\0" + number + b"\0\0\x80" + bytes(17) + mac).ljust(236, b"\0") + MAGIC \
-        + b"\x35\1\1" + b"\x3d\7\1" + mac + b"\x37\3\1\3\6" + b"\xff"
+    question = (QUESTION + b"\0" + number + b"\0\0\x80" + bytes(17) + mac).ljust(236, b"\0") + MAGIC + bytes((
+        MESSAGE_TYPE, 1, DISCOVER, CLIENT, 7, ETHERNET, *mac, WISHES, 3, SUBNET_MASK, ROUTER, NAME_SERVERS, END))
     found = {}
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         try:
@@ -132,7 +137,7 @@ class Listener:
         sock.setblocking(False)
         try:
             # What goes to everybody reaches the address of the adapter on Windows, and only the address of all on Linux.
-            sock.bind((own if WINDOWS else "255.255.255.255", PORT))
+            sock.bind((own if WINDOWS else EVERYBODY, PORT))
         except OSError:
             # On Linux only root may, and a DHCP server of this computer can have the port for itself.
             sock.close()

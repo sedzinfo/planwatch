@@ -11,6 +11,7 @@ import time
 import tkinter.font as tkfont
 from pathlib import Path
 
+TITLE = "LAN Watch"
 WINDOWS = os.name == "nt"
 
 

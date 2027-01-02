@@ -140,7 +140,7 @@ class WifiGraph(tk.Canvas):
     def choose(self, event):
         """Chooses the access point under the mouse, and shows what is known about it. A click beside all arches chooses none."""
         self.tab.table.selection_set(self.find_mac(event.x, event.y) or ())
-        self.app.show_details()
+        self.app.details.show_details()
         self.draw()
 
     ############################################################################
